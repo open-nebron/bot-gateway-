@@ -1,0 +1,192 @@
+import { env } from '../../config/env.js';
+import { AppError, ServiceUnavailableError } from '../../utils/errors.js';
+
+export interface ConversationMeta {
+  id: string;
+  kind: string;
+  name?: string | null;
+  spaceId?: string | null;
+  channelId?: string | null;
+  memberIds: string[];
+  encryptionLocked: boolean;
+}
+
+export interface BotMessagePayload {
+  senderId: string;
+  content?: string;
+  embeds?: Array<Record<string, unknown>>;
+  components?: Array<Record<string, unknown>>;
+  botName?: string;
+  botAvatarUrl?: string | null;
+  interactionId?: string;
+}
+
+export interface PlatformBridge {
+  getConversationMeta(conversationId: string): Promise<ConversationMeta | null>;
+  sendBotMessage(conversationId: string, payload: BotMessagePayload): Promise<Record<string, unknown>>;
+  editBotMessage(
+    conversationId: string,
+    messageId: string,
+    payload: BotMessagePayload
+  ): Promise<Record<string, unknown>>;
+  deleteMessage(conversationId: string, messageId: string): Promise<void>;
+  triggerTyping(conversationId: string, botId: string): Promise<void>;
+  addMemberRole(
+    spaceId: string,
+    userId: string,
+    roleId: string,
+    actorId: string
+  ): Promise<Record<string, unknown>>;
+}
+
+async function parseErrorAndThrow(res: Response, fallbackMsg: string): Promise<never> {
+  let code = 'upstream_error';
+  let message = fallbackMsg;
+  try {
+    const json = (await res.json()) as { error?: { code?: string; message?: string }; message?: string };
+    code = json?.error?.code || code;
+    message = json?.error?.message || json?.message || message;
+  } catch {
+    // Ignore non-JSON error bodies
+  }
+  throw new AppError(res.status, code, message);
+}
+
+export class HttpPlatformBridge implements PlatformBridge {
+  private readonly chatUrl: string;
+  private readonly spacesUrl: string;
+  private readonly internalToken: string;
+
+  constructor(options: {
+    chatUrl?: string;
+    spacesUrl?: string;
+    internalToken?: string;
+  } = {}) {
+    this.chatUrl = (options.chatUrl ?? env.CHAT_URL).replace(/\/+$/, '');
+    this.spacesUrl = (options.spacesUrl ?? env.SPACES_URL).replace(/\/+$/, '');
+    this.internalToken = options.internalToken ?? env.INTERNAL_TOKEN;
+  }
+
+  private headers(): Record<string, string> {
+    return {
+      'Content-Type': 'application/json',
+      'x-internal-token': this.internalToken,
+    };
+  }
+
+  async getConversationMeta(conversationId: string): Promise<ConversationMeta | null> {
+    let res: Response;
+    try {
+      res = await fetch(
+        `${this.chatUrl}/internal/conversations/${encodeURIComponent(conversationId)}`,
+        {
+          headers: { 'x-internal-token': this.internalToken },
+          signal: AbortSignal.timeout(3000),
+        }
+      );
+    } catch {
+      throw new ServiceUnavailableError('Chat service unavailable');
+    }
+
+    if (res.status === 404) return null;
+    if (!res.ok) {
+      await parseErrorAndThrow(res, `Failed loading conversation ${conversationId}`);
+    }
+    const json = (await res.json()) as { conversation?: ConversationMeta };
+    return json.conversation ?? null;
+  }
+
+  async sendBotMessage(
+    conversationId: string,
+    payload: BotMessagePayload
+  ): Promise<Record<string, unknown>> {
+    const res = await fetch(
+      `${this.chatUrl}/internal/bot/channels/${encodeURIComponent(conversationId)}/messages`,
+      {
+        method: 'POST',
+        headers: this.headers(),
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    if (!res.ok) {
+      await parseErrorAndThrow(res, 'Failed to send bot message');
+    }
+    const json = (await res.json()) as { data?: Record<string, unknown> };
+    return json.data ?? {};
+  }
+
+  async editBotMessage(
+    conversationId: string,
+    messageId: string,
+    payload: BotMessagePayload
+  ): Promise<Record<string, unknown>> {
+    const res = await fetch(
+      `${this.chatUrl}/internal/bot/channels/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}`,
+      {
+        method: 'PATCH',
+        headers: this.headers(),
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    if (!res.ok) {
+      await parseErrorAndThrow(res, 'Failed to edit bot message');
+    }
+    const json = (await res.json()) as { data?: Record<string, unknown> };
+    return json.data ?? {};
+  }
+
+  async deleteMessage(conversationId: string, messageId: string): Promise<void> {
+    const res = await fetch(
+      `${this.chatUrl}/internal/conversations/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}`,
+      {
+        method: 'DELETE',
+        headers: { 'x-internal-token': this.internalToken },
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    if (!res.ok) {
+      await parseErrorAndThrow(res, 'Failed to delete message');
+    }
+  }
+
+  async triggerTyping(conversationId: string, botId: string): Promise<void> {
+    const res = await fetch(
+      `${this.chatUrl}/internal/bot/channels/${encodeURIComponent(conversationId)}/typing`,
+      {
+        method: 'POST',
+        headers: this.headers(),
+        body: JSON.stringify({ senderId: botId }),
+        signal: AbortSignal.timeout(3000),
+      }
+    );
+    if (!res.ok && res.status !== 204) {
+      await parseErrorAndThrow(res, 'Failed to trigger typing indicator');
+    }
+  }
+
+  async addMemberRole(
+    spaceId: string,
+    userId: string,
+    roleId: string,
+    actorId: string
+  ): Promise<Record<string, unknown>> {
+    const res = await fetch(
+      `${this.spacesUrl}/internal/spaces/${encodeURIComponent(spaceId)}/members/${encodeURIComponent(userId)}/roles/${encodeURIComponent(roleId)}`,
+      {
+        method: 'PUT',
+        headers: this.headers(),
+        body: JSON.stringify({ actorId }),
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    if (!res.ok) {
+      await parseErrorAndThrow(res, 'Failed to assign member role');
+    }
+    const json = (await res.json()) as { member?: Record<string, unknown> };
+    return json.member ?? {};
+  }
+}
+
+export const defaultPlatformBridge = new HttpPlatformBridge();

@@ -1,0 +1,77 @@
+import fastify, { type FastifyInstance } from 'fastify';
+import cors from '@fastify/cors';
+import helmet from '@fastify/helmet';
+import type { Db } from 'mongodb';
+import { getAllowedOrigins } from './config/env.js';
+import { buildLoggerOptions } from './plugins/logging.js';
+import { registerDocs } from './plugins/docs.js';
+import { fastifyErrorHandler } from './utils/errors.js';
+import type { BotTokenBucketLimiter } from './plugins/rate-limit.js';
+import { createHealthRoutes, type HealthRouteDeps } from './modules/health/health.routes.js';
+import { createBotsRoutes } from './modules/bots/routes.js';
+import { createOAuth2Routes } from './modules/oauth2/routes.js';
+import { createBotRestRoutes } from './modules/rest/routes.js';
+import type { BotsService } from './modules/bots/service.js';
+import type { PlatformBridge } from './modules/bridges/platform-bridge.js';
+
+export interface BuildAppOptions {
+  db?: Db;
+  healthDeps?: HealthRouteDeps;
+  botsService?: BotsService;
+  bridge?: PlatformBridge;
+  rateLimiter?: BotTokenBucketLimiter;
+}
+
+export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyInstance> {
+  const app = fastify({
+    logger: buildLoggerOptions(),
+    bodyLimit: 65536,
+    trustProxy: true,
+  });
+
+  await app.register(helmet, {
+    contentSecurityPolicy: false,
+  });
+
+  await app.register(cors, {
+    origin: (origin, cb) => {
+      if (!origin) {
+        cb(null, true);
+        return;
+      }
+      const allowedOrigins = getAllowedOrigins();
+      if (allowedOrigins.includes(origin) || allowedOrigins.includes('*')) {
+        cb(null, true);
+        return;
+      }
+      cb(new Error('Not allowed by CORS'), false);
+    },
+    credentials: true,
+  });
+
+  await registerDocs(app);
+
+  app.setErrorHandler(fastifyErrorHandler);
+  app.setNotFoundHandler((_request, reply) => {
+    reply.status(404).send({
+      error: {
+        code: 'not_found',
+        message: 'Route not found',
+      },
+    });
+  });
+
+  await app.register(createHealthRoutes(options.healthDeps));
+  await app.register(createBotsRoutes(options.botsService));
+  await app.register(createOAuth2Routes({ db: options.db }));
+  await app.register(
+    createBotRestRoutes({
+      db: options.db,
+      botsService: options.botsService,
+      bridge: options.bridge,
+      rateLimiter: options.rateLimiter,
+    })
+  );
+
+  return app;
+}
