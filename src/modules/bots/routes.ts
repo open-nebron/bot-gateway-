@@ -78,6 +78,30 @@ export function createBotsRoutes(service: BotsService = defaultBotsService): Fas
       }
     );
 
+    app.put(
+      '/gateway/commands',
+      {
+        schema: {
+          description: 'Register or update a slash command using Bot token authentication',
+          tags: ['Gateway'],
+          security: [{ botToken: [] }],
+        },
+      },
+      async (request) => {
+        const bot = await service.authenticateBotToken(request.headers.authorization);
+        const body = upsertCommandSchema.parse(request.body ?? {});
+        const command = await service.upsertCommand({
+          botId: bot.botId,
+          actorUserId: bot.ownerId,
+          name: body.name,
+          description: body.description,
+          options: body.options,
+          defaultMemberPermissions: String(body.defaultMemberPermissions),
+        });
+        return { command };
+      }
+    );
+
     app.get(
       '/bots/:id',
       {
