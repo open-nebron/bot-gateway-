@@ -11,6 +11,7 @@ import { createHealthRoutes, type HealthRouteDeps } from './modules/health/healt
 import { createBotsRoutes } from './modules/bots/routes.js';
 import { createOAuth2Routes } from './modules/oauth2/routes.js';
 import { createBotRestRoutes } from './modules/rest/routes.js';
+import { createInteractionsRoutes } from './modules/interactions/routes.js';
 import { BotsService, defaultBotsService } from './modules/bots/service.js';
 import type { PlatformBridge } from './modules/bridges/platform-bridge.js';
 import { BotGatewayHub } from './modules/gateway/hub.js';
@@ -104,6 +105,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
       botsService,
       bridge: options.bridge,
       rateLimiter: options.rateLimiter,
+    })
+  );
+  await app.register(
+    createInteractionsRoutes({
+      db: options.db,
+      botsService,
+      bridge: options.bridge,
+      eventDispatcher,
     })
   );
 

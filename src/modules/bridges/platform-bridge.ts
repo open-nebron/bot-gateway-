@@ -19,6 +19,19 @@ export interface BotMessagePayload {
   botName?: string;
   botAvatarUrl?: string | null;
   interactionId?: string;
+  ephemeral?: boolean;
+  targetUserId?: string;
+}
+
+export interface BotModalPayload {
+  targetUserId: string;
+  interactionId: string;
+  botId: string;
+  botName?: string;
+  conversationId: string;
+  customId: string;
+  title: string;
+  fields: Array<Record<string, unknown>>;
 }
 
 export interface PlatformBridge {
@@ -37,6 +50,7 @@ export interface PlatformBridge {
     roleId: string,
     actorId: string
   ): Promise<Record<string, unknown>>;
+  openBotModal(payload: BotModalPayload): Promise<void>;
 }
 
 async function parseErrorAndThrow(res: Response, fallbackMsg: string): Promise<never> {
@@ -186,6 +200,18 @@ export class HttpPlatformBridge implements PlatformBridge {
     }
     const json = (await res.json()) as { member?: Record<string, unknown> };
     return json.member ?? {};
+  }
+
+  async openBotModal(payload: BotModalPayload): Promise<void> {
+    const res = await fetch(`${this.chatUrl}/internal/bot/modals`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) {
+      await parseErrorAndThrow(res, 'Failed opening bot modal');
+    }
   }
 }
 
