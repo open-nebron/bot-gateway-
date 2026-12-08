@@ -315,7 +315,7 @@ describe('bot-gateway WebSocket Gateway, intents, heartbeat, sharding, E2E rule,
     expect(e2eFrame).toBeTruthy();
     expect((e2eFrame!.d as any).encrypted).toBe(true);
     expect((e2eFrame!.d as any).metadataOnly).toBe(true);
-    expect((e2eFrame!.d as any).content).toBeNull();
+    expect((e2eFrame!.d as any).content).toBe('[Encrypted]');
     expect(JSON.stringify(e2eFrame)).not.toContain('CIPHERTEXT_SECRET_SHOULD_NOT_LEAK');
 
     expect(f2.some((f) => f.t === 'MESSAGE_UPDATE')).toBe(true);

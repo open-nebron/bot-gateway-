@@ -70,6 +70,12 @@ describe('Stage BOTS-5: Dashboard management, token regen, team, command delete 
       triggerTyping: vi.fn(async () => {}),
       addMemberRole: vi.fn(async () => ({})),
       openBotModal: vi.fn(async () => {}),
+      installBotInSpace: vi.fn(async (p) => ({
+        spaceId: p.spaceId,
+        botId: p.botId,
+        encryptionEnabled: true,
+        installed: true,
+      })),
     };
   }
 
@@ -213,6 +219,26 @@ describe('Stage BOTS-5: Dashboard management, token regen, team, command delete 
       activeConnections: 1,
     });
     expect(analyticsRes.json().wsUptimeSeconds).toBeGreaterThanOrEqual(0);
+
+    // Stage BOTS-6: OAuth2 space install calls spaces-service and returns E2E warning flag
+    const installRes = await app.inject({
+      method: 'POST',
+      url: `/bots/${botId}/install`,
+      headers: { Authorization: `Bearer ${ownerJwt}` },
+      payload: {
+        targetId: 'space_e2e_1',
+        targetType: 'space',
+        permissions: serializePermissions(PermissionBits.SEND_MESSAGES),
+      },
+    });
+    expect(installRes.statusCode).toBe(201);
+    expect(installRes.json().spaceEncryptionEnabled).toBe(true);
+    expect(bridge.installBotInSpace).toHaveBeenCalledWith(
+      expect.objectContaining({
+        spaceId: 'space_e2e_1',
+        botId,
+      })
+    );
 
     ws.close();
   });

@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import { env } from '../../config/env.js';
 import { authenticateJwt } from '../../plugins/jwt.js';
+import { defaultPlatformBridge, type PlatformBridge } from '../bridges/platform-bridge.js';
 import type { BotGatewayHub } from '../gateway/hub.js';
 import { GatewayIntentBits, GatewayOpcode } from '../gateway/protocol.js';
 import { BotsService, defaultBotsService } from './service.js';
@@ -52,7 +53,8 @@ const teamMemberBodySchema = z.object({
 
 export function createBotsRoutes(
   service: BotsService = defaultBotsService,
-  gatewayHub?: BotGatewayHub
+  gatewayHub?: BotGatewayHub,
+  bridge: PlatformBridge = defaultPlatformBridge
 ): FastifyPluginAsync {
   return async (app: FastifyInstance) => {
     app.get(
@@ -201,6 +203,21 @@ export function createBotsRoutes(
         async (request, reply) => {
           const { id } = request.params as { id: string };
           const body = installBotBodySchema.parse(request.body ?? {});
+          const botProfile = await service.getBotById(id);
+
+          let spaceEncryptionEnabled = false;
+          if (body.targetType === 'space') {
+            const spRes = await bridge.installBotInSpace({
+              spaceId: body.targetId,
+              botId: id,
+              name: botProfile.name,
+              avatarUrl: botProfile.avatarUrl,
+              permissions: String(body.permissions),
+              addedBy: request.user!.userId,
+            });
+            spaceEncryptionEnabled = Boolean(spRes?.encryptionEnabled);
+          }
+
           const install = await service.installBot({
             botId: id,
             targetId: body.targetId,
@@ -208,7 +225,7 @@ export function createBotsRoutes(
             permissions: body.permissions,
             installedBy: request.user!.userId,
           });
-          return reply.status(201).send({ install });
+          return reply.status(201).send({ install, spaceEncryptionEnabled });
         }
       );
 

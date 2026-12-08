@@ -43,6 +43,12 @@ function createStubBridge(overrides: Partial<PlatformBridge> = {}): PlatformBrid
       roles: [roleId],
     })),
     openBotModal: vi.fn(async () => {}),
+    installBotInSpace: vi.fn(async (p) => ({
+      spaceId: p.spaceId,
+      botId: p.botId,
+      encryptionEnabled: false,
+      installed: true,
+    })),
     ...overrides,
   };
 }

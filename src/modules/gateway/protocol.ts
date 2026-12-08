@@ -79,7 +79,7 @@ export function buildBotMessageEventData(params: {
       spaceId: params.spaceId ?? null,
       guildId: params.spaceId ?? null,
       authorId: params.senderId ?? null,
-      content: null,
+      content: '[Encrypted]',
       encrypted: true,
       metadataOnly: true,
       summary: 'Encrypted message sent by User',

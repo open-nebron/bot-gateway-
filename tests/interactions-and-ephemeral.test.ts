@@ -92,6 +92,12 @@ describe('Stage BOTS-3: Interactions, Ephemeral Replies, Modals, and Slash Comma
       triggerTyping: vi.fn(async () => {}),
       addMemberRole: vi.fn(async () => ({})),
       openBotModal: vi.fn(async () => {}),
+      installBotInSpace: vi.fn(async (p) => ({
+        spaceId: p.spaceId,
+        botId: p.botId,
+        encryptionEnabled: false,
+        installed: true,
+      })),
       ...overrides,
     };
   }

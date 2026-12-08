@@ -97,7 +97,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   });
 
   await app.register(createHealthRoutes(options.healthDeps));
-  await app.register(createBotsRoutes(botsService, gatewayHub));
+  await app.register(createBotsRoutes(botsService, gatewayHub, options.bridge));
   await app.register(createOAuth2Routes({ db: options.db }));
   await app.register(
     createBotRestRoutes({

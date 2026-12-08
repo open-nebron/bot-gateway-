@@ -51,6 +51,14 @@ export interface PlatformBridge {
     actorId: string
   ): Promise<Record<string, unknown>>;
   openBotModal(payload: BotModalPayload): Promise<void>;
+  installBotInSpace(params: {
+    spaceId: string;
+    botId: string;
+    name: string;
+    avatarUrl?: string | null;
+    permissions: string;
+    addedBy: string;
+  }): Promise<{ spaceId: string; botId: string; encryptionEnabled: boolean; installed: boolean }>;
 }
 
 async function parseErrorAndThrow(res: Response, fallbackMsg: string): Promise<never> {
@@ -212,6 +220,40 @@ export class HttpPlatformBridge implements PlatformBridge {
     if (!res.ok) {
       await parseErrorAndThrow(res, 'Failed opening bot modal');
     }
+  }
+
+  async installBotInSpace(params: {
+    spaceId: string;
+    botId: string;
+    name: string;
+    avatarUrl?: string | null;
+    permissions: string;
+    addedBy: string;
+  }): Promise<{ spaceId: string; botId: string; encryptionEnabled: boolean; installed: boolean }> {
+    const res = await fetch(
+      `${this.spacesUrl}/internal/spaces/${encodeURIComponent(params.spaceId)}/bots`,
+      {
+        method: 'POST',
+        headers: this.headers(),
+        body: JSON.stringify({
+          botId: params.botId,
+          name: params.name,
+          avatarUrl: params.avatarUrl ?? null,
+          permissions: params.permissions,
+          addedBy: params.addedBy,
+        }),
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    if (!res.ok) {
+      await parseErrorAndThrow(res, 'Failed adding bot to Space');
+    }
+    return (await res.json()) as {
+      spaceId: string;
+      botId: string;
+      encryptionEnabled: boolean;
+      installed: boolean;
+    };
   }
 }
 
