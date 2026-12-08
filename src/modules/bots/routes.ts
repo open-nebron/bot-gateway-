@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import { authenticateJwt } from '../../plugins/jwt.js';
+import { GatewayIntentBits, GatewayOpcode } from '../gateway/protocol.js';
 import { BotsService, defaultBotsService } from './service.js';
 
 const createBotBodySchema = z.object({
@@ -30,8 +31,53 @@ const upsertCommandSchema = z.object({
   defaultMemberPermissions: z.union([z.string(), z.number().int().nonnegative()]).optional().default('0'),
 });
 
+const webhookBodySchema = z.object({
+  url: z.string().url().nullable(),
+  secret: z.string().min(8).max(128).nullable().optional(),
+});
+
 export function createBotsRoutes(service: BotsService = defaultBotsService): FastifyPluginAsync {
   return async (app: FastifyInstance) => {
+    app.get(
+      '/gateway/info',
+      {
+        schema: {
+          description: 'Gateway connection endpoint, sharding, opcodes, and intent constants',
+          tags: ['Gateway'],
+        },
+      },
+      async () => ({
+        url: '/gateway',
+        shards: 1,
+        heartbeat_interval: 30000,
+        heartbeat_timeout: 45000,
+        opcodes: GatewayOpcode,
+        intents: GatewayIntentBits,
+      })
+    );
+
+    app.put(
+      '/gateway/webhook',
+      {
+        schema: {
+          description: 'Register or clear webhook fallback URL using Bot token authentication',
+          tags: ['Gateway'],
+          security: [{ botToken: [] }],
+        },
+      },
+      async (request) => {
+        const bot = await service.authenticateBotToken(request.headers.authorization);
+        const body = webhookBodySchema.parse(request.body ?? {});
+        const updated = await service.updateWebhook({
+          botId: bot.botId,
+          url: body.url,
+          secret: body.secret,
+          skipOwnerCheck: true,
+        });
+        return { bot: updated };
+      }
+    );
+
     app.get(
       '/bots/:id',
       {
@@ -146,6 +192,28 @@ export function createBotsRoutes(service: BotsService = defaultBotsService): Fas
             defaultMemberPermissions: String(body.defaultMemberPermissions),
           });
           return { command };
+        }
+      );
+
+      authedApp.put(
+        '/bots/:id/webhook',
+        {
+          schema: {
+            description: 'Register or clear webhook fallback URL when bot WS is offline',
+            tags: ['Bots'],
+            security: [{ bearerAuth: [] }],
+          },
+        },
+        async (request) => {
+          const { id } = request.params as { id: string };
+          const body = webhookBodySchema.parse(request.body ?? {});
+          const bot = await service.updateWebhook({
+            botId: id,
+            actorUserId: request.user!.userId,
+            url: body.url,
+            secret: body.secret,
+          });
+          return { bot };
         }
       );
     });

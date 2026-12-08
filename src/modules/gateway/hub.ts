@@ -1,0 +1,414 @@
+import crypto from 'node:crypto';
+import type { IncomingMessage, Server } from 'node:http';
+import type { Socket } from 'node:net';
+import { URL } from 'node:url';
+import type { Db } from 'mongodb';
+import { WebSocket, WebSocketServer } from 'ws';
+import { env } from '../../config/env.js';
+import type { AuthBot } from '../../plugins/jwt.js';
+import {
+  getBotInstallsCollection,
+  getBotsCollection,
+  getDb,
+  type BotDocument,
+} from '../../plugins/mongo.js';
+import { BotTokenBucketLimiter } from '../../plugins/rate-limit.js';
+import { BotsService, defaultBotsService } from '../bots/service.js';
+import {
+  computeShardId,
+  GatewayOpcode,
+  type GatewayEventName,
+  type GatewayFrame,
+} from './protocol.js';
+import { deliverWebhookEvent, type WebhookFetch } from './webhook-dispatcher.js';
+
+export interface GatewayConnection {
+  id: string;
+  ws: WebSocket;
+  bot: AuthBot;
+  shard: number;
+  totalShards: number;
+  seq: number;
+  lastHeartbeatAt: number;
+  sessionId: string;
+}
+
+export interface BotGatewayHubOptions {
+  db?: Db;
+  botsService?: BotsService;
+  wsRateLimiter?: BotTokenBucketLimiter;
+  heartbeatIntervalMs?: number;
+  heartbeatTimeoutMs?: number;
+  sweepIntervalMs?: number;
+  webhookFetch?: WebhookFetch;
+}
+
+export class BotGatewayHub {
+  private readonly customDb?: Db;
+  private readonly botsService: BotsService;
+  private readonly wsRateLimiter: BotTokenBucketLimiter;
+  private readonly heartbeatIntervalMs: number;
+  private readonly heartbeatTimeoutMs: number;
+  private readonly sweepIntervalMs: number;
+  private readonly webhookFetch?: WebhookFetch;
+
+  private wss: WebSocketServer | null = null;
+  private sweepTimer: NodeJS.Timeout | null = null;
+  private readonly connectionsByBot = new Map<string, Set<GatewayConnection>>();
+  private serverAttached: Server | null = null;
+  private readonly upgradeHandler: (
+    request: IncomingMessage,
+    socket: Socket,
+    head: Buffer
+  ) => void;
+
+  constructor(options: BotGatewayHubOptions = {}) {
+    this.customDb = options.db;
+    this.botsService =
+      options.botsService ?? (options.db ? new BotsService(options.db) : defaultBotsService);
+    this.wsRateLimiter =
+      options.wsRateLimiter ??
+      new BotTokenBucketLimiter({
+        capacity: env.BOT_WS_EVENTS_PER_MINUTE,
+        windowMs: 60_000,
+        keyPrefix: 'ratelimit:bot:ws:',
+      });
+    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 30_000;
+    this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? 45_000;
+    this.sweepIntervalMs = options.sweepIntervalMs ?? 5_000;
+    this.webhookFetch = options.webhookFetch;
+
+    this.upgradeHandler = (request, socket, head) => {
+      void this.handleUpgrade(request, socket, head);
+    };
+  }
+
+  private resolveDb(): Db {
+    return this.customDb ?? getDb();
+  }
+
+  public attachToServer(server: Server): void {
+    if (this.wss) return;
+
+    this.wss = new WebSocketServer({ noServer: true });
+    this.serverAttached = server;
+    server.on('upgrade', this.upgradeHandler);
+
+    this.sweepTimer = setInterval(() => {
+      this.sweepDeadConnections();
+    }, this.sweepIntervalMs);
+    this.sweepTimer.unref();
+  }
+
+  public async close(): Promise<void> {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
+
+    if (this.serverAttached) {
+      this.serverAttached.off('upgrade', this.upgradeHandler);
+      this.serverAttached = null;
+    }
+
+    for (const set of this.connectionsByBot.values()) {
+      for (const conn of set) {
+        try {
+          conn.ws.close(1001, 'Server shutting down');
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.connectionsByBot.clear();
+
+    if (this.wss) {
+      await new Promise<void>((resolve) => {
+        this.wss!.close(() => resolve());
+      });
+      this.wss = null;
+    }
+  }
+
+  private rejectUpgrade(socket: Socket, statusCode: number, statusText: string): void {
+    try {
+      socket.write(
+        `HTTP/1.1 ${statusCode} ${statusText}\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n${statusText}`
+      );
+    } catch {
+      // ignore
+    }
+    socket.destroy();
+  }
+
+  private async handleUpgrade(
+    request: IncomingMessage,
+    socket: Socket,
+    head: Buffer
+  ): Promise<void> {
+    if (!this.wss) return;
+
+    const parsedUrl = new URL(request.url || '/', 'http://localhost');
+    if (parsedUrl.pathname !== '/gateway') {
+      return;
+    }
+
+    const rawShard = parsedUrl.searchParams.get('shard') ?? '0';
+    const rawTotalShards = parsedUrl.searchParams.get('total_shards') ?? '1';
+    const shard = Number.parseInt(rawShard, 10);
+    const totalShards = Number.parseInt(rawTotalShards, 10);
+
+    if (
+      !Number.isInteger(shard) ||
+      !Number.isInteger(totalShards) ||
+      totalShards < 1 ||
+      shard < 0 ||
+      shard >= totalShards
+    ) {
+      this.rejectUpgrade(socket, 400, 'Invalid shard configuration');
+      return;
+    }
+
+    const authHeader =
+      typeof request.headers.authorization === 'string'
+        ? request.headers.authorization
+        : parsedUrl.searchParams.get('token')
+          ? `Bot ${parsedUrl.searchParams.get('token')}`
+          : undefined;
+
+    let bot: AuthBot;
+    try {
+      bot = await this.botsService.authenticateBotToken(authHeader);
+    } catch {
+      this.rejectUpgrade(socket, 401, 'Unauthorized');
+      return;
+    }
+
+    this.wss.handleUpgrade(request, socket, head, (ws) => {
+      void this.onConnection(ws, bot, shard, totalShards);
+    });
+  }
+
+  private async onConnection(
+    ws: WebSocket,
+    bot: AuthBot,
+    shard: number,
+    totalShards: number
+  ): Promise<void> {
+    const conn: GatewayConnection = {
+      id: crypto.randomUUID(),
+      ws,
+      bot,
+      shard,
+      totalShards,
+      seq: 0,
+      lastHeartbeatAt: Date.now(),
+      sessionId: crypto.randomBytes(12).toString('hex'),
+    };
+
+    if (!this.connectionsByBot.has(bot.botId)) {
+      this.connectionsByBot.set(bot.botId, new Set());
+    }
+    this.connectionsByBot.get(bot.botId)!.add(conn);
+
+    ws.on('message', (raw) => {
+      this.handleIncomingFrame(conn, raw);
+    });
+
+    const cleanup = () => {
+      const set = this.connectionsByBot.get(bot.botId);
+      if (set) {
+        set.delete(conn);
+        if (set.size === 0) {
+          this.connectionsByBot.delete(bot.botId);
+        }
+      }
+    };
+    ws.on('close', cleanup);
+    ws.on('error', cleanup);
+
+    // Send HELLO (op 10)
+    this.sendFrame(conn.ws, {
+      op: GatewayOpcode.HELLO,
+      d: { heartbeat_interval: this.heartbeatIntervalMs },
+    });
+
+    // Send READY (op 0) with bot metadata & sharded installed spaces
+    let spaces: Array<{ id: string; permissions: string; installedBy: string }> = [];
+    try {
+      const installs = await getBotInstallsCollection(this.resolveDb())
+        .find({ botId: bot.botId, targetType: 'space' })
+        .toArray();
+      spaces = installs
+        .filter((inst) => computeShardId(inst.targetId, totalShards) === shard)
+        .map((inst) => ({
+          id: inst.targetId,
+          permissions: inst.permissions,
+          installedBy: inst.installedBy,
+        }));
+    } catch {
+      spaces = [];
+    }
+
+    conn.seq += 1;
+    this.sendFrame(conn.ws, {
+      op: GatewayOpcode.DISPATCH,
+      t: 'READY',
+      s: conn.seq,
+      d: {
+        v: 1,
+        session_id: conn.sessionId,
+        shard: [shard, totalShards],
+        bot: {
+          id: bot.botId,
+          name: bot.name,
+          avatarUrl: bot.avatarUrl,
+          ownerId: bot.ownerId,
+          flags: bot.flags,
+          isVerified: bot.isVerified,
+          isBot: true,
+        },
+        spaces,
+        guilds: spaces,
+      },
+    });
+  }
+
+  private handleIncomingFrame(conn: GatewayConnection, raw: unknown): void {
+    let text = '';
+    if (typeof raw === 'string') {
+      text = raw;
+    } else if (Buffer.isBuffer(raw)) {
+      text = raw.toString('utf8');
+    } else if (Array.isArray(raw)) {
+      text = Buffer.concat(raw as Buffer[]).toString('utf8');
+    } else {
+      return;
+    }
+
+    let parsed: GatewayFrame;
+    try {
+      parsed = JSON.parse(text) as GatewayFrame;
+    } catch {
+      return;
+    }
+
+    if (parsed.op === GatewayOpcode.HEARTBEAT) {
+      conn.lastHeartbeatAt = Date.now();
+      this.sendFrame(conn.ws, { op: GatewayOpcode.HEARTBEAT_ACK });
+    } else if (parsed.op === GatewayOpcode.HEARTBEAT_ACK) {
+      conn.lastHeartbeatAt = Date.now();
+    }
+  }
+
+  public sweepDeadConnections(nowMs: number = Date.now()): number {
+    let closedCount = 0;
+    for (const [botId, set] of this.connectionsByBot.entries()) {
+      for (const conn of Array.from(set)) {
+        if (nowMs - conn.lastHeartbeatAt > this.heartbeatTimeoutMs) {
+          closedCount += 1;
+          set.delete(conn);
+          try {
+            conn.ws.close(4009, 'Heartbeat timeout');
+          } catch {
+            // ignore
+          }
+        }
+      }
+      if (set.size === 0) {
+        this.connectionsByBot.delete(botId);
+      }
+    }
+    return closedCount;
+  }
+
+  private sendFrame(ws: WebSocket, frame: GatewayFrame): void {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(frame));
+    }
+  }
+
+  public getConnectionCount(botId?: string): number {
+    if (botId) {
+      return this.connectionsByBot.get(botId)?.size ?? 0;
+    }
+    let total = 0;
+    for (const set of this.connectionsByBot.values()) {
+      for (const conn of set) {
+        if (conn.ws.readyState === WebSocket.OPEN) {
+          total += 1;
+        }
+      }
+    }
+    return total;
+  }
+
+  public async dispatchToBot(params: {
+    botId: string;
+    event: GatewayEventName;
+    spaceId?: string | null;
+    data: Record<string, unknown>;
+    botDoc?: BotDocument | null;
+  }): Promise<'ws' | 'webhook' | 'rate_limited' | 'dropped'> {
+    const activeSet = this.connectionsByBot.get(params.botId);
+    const matchingConns = activeSet
+      ? Array.from(activeSet).filter(
+          (conn) =>
+            conn.ws.readyState === WebSocket.OPEN &&
+            computeShardId(params.spaceId, conn.totalShards) === conn.shard
+        )
+      : [];
+
+    if (matchingConns.length > 0) {
+      const rl = await this.wsRateLimiter.consume(params.botId);
+      if (!rl.allowed) {
+        return 'rate_limited';
+      }
+
+      for (const conn of matchingConns) {
+        conn.seq += 1;
+        this.sendFrame(conn.ws, {
+          op: GatewayOpcode.DISPATCH,
+          t: params.event,
+          s: conn.seq,
+          d: params.data,
+        });
+      }
+      return 'ws';
+    }
+
+    // Bot has no live WS connection for this shard; check overall online state vs webhook fallback
+    const hasAnyOpenWs =
+      activeSet !== undefined &&
+      Array.from(activeSet).some((conn) => conn.ws.readyState === WebSocket.OPEN);
+
+    if (hasAnyOpenWs) {
+      // Bot IS connected, just not on the shard owning this space -> do not fire offline webhook
+      return 'dropped';
+    }
+
+    // Offline fallback to webhookUrl if configured
+    let botDoc = params.botDoc;
+    if (!botDoc) {
+      const bots = getBotsCollection(this.resolveDb());
+      const { ObjectId } = await import('mongodb');
+      if (ObjectId.isValid(params.botId)) {
+        botDoc = await bots.findOne({ _id: new ObjectId(params.botId) });
+      }
+    }
+
+    if (botDoc?.webhookUrl) {
+      const ok = await deliverWebhookEvent({
+        botId: params.botId,
+        webhookUrl: botDoc.webhookUrl,
+        webhookSecret: botDoc.webhookSecret ?? null,
+        event: params.event,
+        data: params.data,
+        fetchImpl: this.webhookFetch,
+      });
+      return ok ? 'webhook' : 'dropped';
+    }
+
+    return 'dropped';
+  }
+}

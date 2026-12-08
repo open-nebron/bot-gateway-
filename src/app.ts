@@ -11,8 +11,17 @@ import { createHealthRoutes, type HealthRouteDeps } from './modules/health/healt
 import { createBotsRoutes } from './modules/bots/routes.js';
 import { createOAuth2Routes } from './modules/oauth2/routes.js';
 import { createBotRestRoutes } from './modules/rest/routes.js';
-import type { BotsService } from './modules/bots/service.js';
+import { BotsService, defaultBotsService } from './modules/bots/service.js';
 import type { PlatformBridge } from './modules/bridges/platform-bridge.js';
+import { BotGatewayHub } from './modules/gateway/hub.js';
+import { BotEventDispatcher } from './modules/gateway/dispatcher.js';
+
+declare module 'fastify' {
+  interface FastifyInstance {
+    gatewayHub: BotGatewayHub;
+    eventDispatcher: BotEventDispatcher;
+  }
+}
 
 export interface BuildAppOptions {
   db?: Db;
@@ -20,6 +29,8 @@ export interface BuildAppOptions {
   botsService?: BotsService;
   bridge?: PlatformBridge;
   rateLimiter?: BotTokenBucketLimiter;
+  gatewayHub?: BotGatewayHub;
+  eventDispatcher?: BotEventDispatcher;
 }
 
 export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyInstance> {
@@ -61,13 +72,36 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     });
   });
 
+  const botsService =
+    options.botsService ?? (options.db ? new BotsService(options.db) : defaultBotsService);
+  const gatewayHub =
+    options.gatewayHub ??
+    new BotGatewayHub({
+      db: options.db,
+      botsService,
+    });
+  const eventDispatcher =
+    options.eventDispatcher ??
+    new BotEventDispatcher({
+      db: options.db,
+      hub: gatewayHub,
+    });
+
+  app.decorate('gatewayHub', gatewayHub);
+  app.decorate('eventDispatcher', eventDispatcher);
+
+  gatewayHub.attachToServer(app.server);
+  app.addHook('onClose', async () => {
+    await gatewayHub.close();
+  });
+
   await app.register(createHealthRoutes(options.healthDeps));
-  await app.register(createBotsRoutes(options.botsService));
+  await app.register(createBotsRoutes(botsService));
   await app.register(createOAuth2Routes({ db: options.db }));
   await app.register(
     createBotRestRoutes({
       db: options.db,
-      botsService: options.botsService,
+      botsService,
       bridge: options.bridge,
       rateLimiter: options.rateLimiter,
     })

@@ -27,6 +27,7 @@ export interface SerializedBot {
   flags: number;
   isVerified: boolean;
   isBot: true;
+  webhookUrl: string | null;
   createdAt: string;
 }
 
@@ -40,6 +41,7 @@ export function serializeBot(doc: BotDocument): SerializedBot {
     flags: doc.flags,
     isVerified: Boolean(doc.isVerified),
     isBot: true,
+    webhookUrl: doc.webhookUrl ?? null,
     createdAt: doc.createdAt instanceof Date ? doc.createdAt.toISOString() : String(doc.createdAt),
   };
 }
@@ -230,6 +232,46 @@ export class BotsService {
 
   async listCommands(botId: string) {
     return getBotCommandsCollection(this.db()).find({ botId }).toArray();
+  }
+
+  async updateWebhook(params: {
+    botId: string;
+    actorUserId?: string;
+    url: string | null;
+    secret?: string | null;
+    skipOwnerCheck?: boolean;
+  }): Promise<SerializedBot> {
+    if (!ObjectId.isValid(params.botId)) {
+      throw new NotFoundError('Bot not found', 'bot_not_found');
+    }
+    const bots = getBotsCollection(this.db());
+    const bot = await bots.findOne({ _id: new ObjectId(params.botId) });
+    if (!bot) {
+      throw new NotFoundError('Bot not found', 'bot_not_found');
+    }
+
+    if (!params.skipOwnerCheck && params.actorUserId) {
+      const isTeam =
+        bot.ownerId === params.actorUserId ||
+        (bot.teamMemberIds ?? []).includes(params.actorUserId);
+      if (!isTeam) {
+        throw new ForbiddenError('Only the bot owner or team can update webhook settings');
+      }
+    }
+
+    const updated = await bots.findOneAndUpdate(
+      { _id: new ObjectId(params.botId) },
+      {
+        $set: {
+          webhookUrl: params.url,
+          webhookSecret: params.url ? (params.secret ?? bot.webhookSecret ?? null) : null,
+          updatedAt: new Date(),
+        },
+      },
+      { returnDocument: 'after' }
+    );
+
+    return serializeBot(updated!);
   }
 }
 
