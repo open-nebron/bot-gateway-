@@ -1,0 +1,477 @@
+import crypto from 'node:crypto';
+import http from 'node:http';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import type { FastifyInstance } from 'fastify';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { PermissionBits, serializePermissions } from '@nebron/permissions';
+import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  Client,
+  EmbedBuilder,
+  Intents,
+} from '../../../nebron-bot-sdk/dist/index.js';
+import { buildApp } from '../../src/app.js';
+import { BotsService } from '../../src/modules/bots/service.js';
+import { jwksService } from '../../src/plugins/jwt.js';
+import type {
+  BotMessagePayload,
+  ConversationMeta,
+  PlatformBridge,
+} from '../../src/modules/bridges/platform-bridge.js';
+import { BotGatewayHub } from '../../src/modules/gateway/hub.js';
+import { BotEventDispatcher } from '../../src/modules/gateway/dispatcher.js';
+import { GatewayIntentBits } from '../../src/modules/gateway/protocol.js';
+import { BotTokenBucketLimiter } from '../../src/plugins/rate-limit.js';
+import { createMockDb } from '../helpers/mock-db.js';
+
+interface RecordedChannelMessage {
+  id: string;
+  conversationId: string;
+  senderId: string;
+  content: string;
+  embeds?: Array<Record<string, unknown>>;
+  components?: Array<Record<string, unknown>>;
+  ephemeral?: boolean;
+  targetUserId?: string;
+  isBot?: boolean;
+}
+
+describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
+  let app: FastifyInstance | null = null;
+  let sdkClient: Client | null = null;
+  let webhookServer: http.Server | null = null;
+  let baseUrl = '';
+  let privateKey: CryptoKey;
+
+  let db = createMockDb();
+  let botsService: BotsService;
+  let eventDispatcher: BotEventDispatcher;
+  let channelMessages: RecordedChannelMessage[] = [];
+  let userEphemeralInbox: RecordedChannelMessage[] = [];
+  let e2eLockedChannels = new Set<string>();
+
+  beforeEach(async () => {
+    db = createMockDb();
+    botsService = new BotsService(db);
+    channelMessages = [];
+    userEphemeralInbox = [];
+    e2eLockedChannels = new Set(['conv_e2e_locked']);
+
+    const pair = await generateKeyPair('RS256');
+    privateKey = pair.privateKey;
+    const publicJwk = await exportJWK(pair.publicKey);
+    publicJwk.kid = 'e2e-key-1';
+    publicJwk.use = 'sig';
+    publicJwk.alg = 'RS256';
+    jwksService.setLocalJwks({ keys: [publicJwk] });
+
+    const bridge: PlatformBridge = {
+      getConversationMeta: async (conversationId: string): Promise<ConversationMeta | null> => ({
+        id: conversationId,
+        kind: 'channel',
+        name: 'general',
+        spaceId: 'space_e2e_main',
+        channelId: `ch_${conversationId}`,
+        memberIds: ['user_alice', 'user_bob'],
+        encryptionLocked: e2eLockedChannels.has(conversationId),
+      }),
+      sendBotMessage: async (conversationId: string, payload: BotMessagePayload) => {
+        const msg: RecordedChannelMessage = {
+          id: `msg_${channelMessages.length + userEphemeralInbox.length + 1}`,
+          conversationId,
+          senderId: payload.senderId,
+          content: payload.content ?? '',
+          embeds: payload.embeds,
+          components: payload.components,
+          ephemeral: Boolean(payload.ephemeral),
+          targetUserId: payload.targetUserId,
+          isBot: true,
+        };
+        if (payload.ephemeral && payload.targetUserId) {
+          userEphemeralInbox.push(msg);
+        } else {
+          channelMessages.push(msg);
+        }
+        return {
+          ...msg,
+          channelId: conversationId,
+          body: msg.content,
+        };
+      },
+      editBotMessage: async (conversationId, msgId, payload) => ({
+        id: msgId,
+        conversationId,
+        senderId: payload.senderId,
+        body: payload.content ?? '',
+        isBot: true,
+      }),
+      deleteMessage: async () => {},
+      triggerTyping: async () => {},
+      addMemberRole: async (_spaceId, userId, roleId) => ({
+        userId,
+        roles: [roleId],
+      }),
+      openBotModal: async () => {},
+      installBotInSpace: async (p) => ({
+        spaceId: p.spaceId,
+        botId: p.botId,
+        encryptionEnabled: false,
+        installed: true,
+      }),
+    };
+
+    const gatewayHub = new BotGatewayHub({
+      db,
+      botsService,
+      wsRateLimiter: new BotTokenBucketLimiter({ capacity: 120, windowMs: 60_000 }),
+    });
+    eventDispatcher = new BotEventDispatcher({ db, hub: gatewayHub });
+
+    app = await buildApp({
+      db,
+      botsService,
+      bridge,
+      rateLimiter: new BotTokenBucketLimiter({ capacity: 50, windowMs: 1000 }),
+      gatewayHub,
+      eventDispatcher,
+    });
+    baseUrl = await app.listen({ port: 0, host: '127.0.0.1' });
+  });
+
+  afterEach(async () => {
+    if (sdkClient) {
+      await sdkClient.destroy();
+      sdkClient = null;
+    }
+    if (webhookServer) {
+      await new Promise<void>((resolve) => webhookServer!.close(() => resolve()));
+      webhookServer = null;
+    }
+    if (app) {
+      await app.close();
+      app = null;
+    }
+  });
+
+  async function signUserJwt(userId: string): Promise<string> {
+    return new SignJWT({ sub: userId, role: 'user' })
+      .setProtectedHeader({ alg: 'RS256', kid: 'e2e-key-1' })
+      .setIssuer('nebron-auth')
+      .setAudience('core')
+      .setExpirationTime('10m')
+      .sign(privateKey);
+  }
+
+  async function provisionInstalledBot(permissionsBigInt: bigint) {
+    const { bot, token, clientSecret } = await botsService.createBot({
+      ownerId: 'user_alice',
+      name: 'NebronE2EBot',
+      description: 'End-to-end verified bot',
+      flags:
+        GatewayIntentBits.GUILDS |
+        GatewayIntentBits.GUILD_MESSAGES |
+        GatewayIntentBits.MESSAGE_CONTENT |
+        GatewayIntentBits.INTERACTIONS,
+    });
+
+    await botsService.installBot({
+      botId: bot.id,
+      targetId: 'space_e2e_main',
+      targetType: 'space',
+      permissions: serializePermissions(permissionsBigInt),
+      installedBy: 'user_alice',
+    });
+
+    return { bot, token, clientSecret };
+  }
+
+  it('1-4. SDK Connect (READY), Message Reply, Slash Command (/hello), and Button Click Collector', async () => {
+    const { bot, token } = await provisionInstalledBot(
+      PermissionBits.VIEW_CHANNEL | PermissionBits.SEND_MESSAGES
+    );
+    const aliceJwt = await signUserJwt('user_alice');
+
+    // Register /hello command
+    const regCmd = await app!.inject({
+      method: 'PUT',
+      url: `/bots/${bot.id}/commands`,
+      headers: { Authorization: `Bearer ${aliceJwt}` },
+      payload: {
+        name: 'hello',
+        description: 'Greet the interacting user',
+        options: [{ name: 'target', description: 'Optional name', type: 'string', required: false }],
+      },
+    });
+    expect(regCmd.statusCode).toBe(200);
+
+    // 1. SDK Connect & verify READY payload
+    sdkClient = new Client({
+      intents: [Intents.Guilds, Intents.GuildMessages, Intents.MessageContent, Intents.Interactions],
+      baseUrl,
+    });
+
+    let readyPayload: any = null;
+    sdkClient.on('ready', (payload) => {
+      readyPayload = payload;
+    });
+
+    const buttonCollectedPromise = new Promise<string>((resolve) => {
+      sdkClient!.on('messageCreate', async (msg) => {
+        if (msg.encrypted) return;
+        if (msg.content === '!ping') {
+          await msg.reply('Pong!');
+        }
+        if (msg.content === '!confirm') {
+          const prompt = await msg.reply({
+            content: 'Click Confirm below',
+            embeds: [new EmbedBuilder().setTitle('Confirm Action').setColor('#10b981')],
+            components: [
+              new ActionRowBuilder().addComponents(
+                new ButtonBuilder()
+                  .setCustomId('confirm_yes')
+                  .setLabel('Confirm')
+                  .setStyle('Primary')
+              ),
+            ],
+          });
+
+          const click = await prompt.awaitMessageComponent({
+            filter: (i) => i.customId === 'confirm_yes' && i.userId === 'user_alice',
+            time: 5000,
+          });
+          await click.reply({ content: 'Button confirmed!', ephemeral: true });
+          resolve(click.customId || '');
+        }
+      });
+    });
+
+    const slashHandledPromise = new Promise<string>((resolve) => {
+      sdkClient!.on('interactionCreate', async (interaction) => {
+        if (interaction.isCommand() && interaction.commandName === 'hello') {
+          const target = interaction.getOption<string>('target') || 'Developer';
+          await interaction.reply({ content: `Hello, ${target}!`, ephemeral: true });
+          resolve(`Hello, ${target}!`);
+        }
+      });
+    });
+
+    await sdkClient.login(token);
+    expect(readyPayload).toBeTruthy();
+    expect(readyPayload.bot.id).toBe(bot.id);
+    expect(readyPayload.bot.isBot).toBe(true);
+    expect(readyPayload.spaces).toHaveLength(1);
+    expect(readyPayload.spaces[0].id).toBe('space_e2e_main');
+
+    // 2. Message Reply: User sends "!ping" -> Bot replies "Pong!" -> User sees reply in channel
+    await eventDispatcher.handlePlatformEvent('chat.message.created', {
+      messageId: 'u_msg_1',
+      conversationId: 'conv_plain_1',
+      spaceId: 'space_e2e_main',
+      senderId: 'user_alice',
+      bodyPreview: '!ping',
+      encrypted: false,
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(channelMessages.some((m) => m.content === 'Pong!' && m.isBot)).toBe(true);
+
+    // 3. Slash Command: User types /hello -> Bot responds ephemerally
+    const cmdTrigRes = await app!.inject({
+      method: 'POST',
+      url: '/bot-gateway/interactions',
+      headers: { Authorization: `Bearer ${aliceJwt}` },
+      payload: {
+        type: 'command',
+        botId: bot.id,
+        conversationId: 'conv_plain_1',
+        commandName: 'hello',
+        options: { target: 'Nebron' },
+      },
+    });
+    expect(cmdTrigRes.statusCode).toBe(201);
+    expect(await slashHandledPromise).toBe('Hello, Nebron!');
+    expect(
+      userEphemeralInbox.some(
+        (m) => m.content === 'Hello, Nebron!' && m.ephemeral && m.targetUserId === 'user_alice'
+      )
+    ).toBe(true);
+    expect(channelMessages.some((m) => m.content === 'Hello, Nebron!')).toBe(false);
+
+    // 4. Button Click: Bot sends button -> User clicks -> Collector resolves & replies ephemerally
+    await eventDispatcher.handlePlatformEvent('chat.message.created', {
+      messageId: 'u_msg_2',
+      conversationId: 'conv_plain_1',
+      spaceId: 'space_e2e_main',
+      senderId: 'user_alice',
+      bodyPreview: '!confirm',
+      encrypted: false,
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    const promptMsg = channelMessages.find((m) => m.content === 'Click Confirm below');
+    expect(promptMsg).toBeTruthy();
+
+    const btnClickRes = await app!.inject({
+      method: 'POST',
+      url: '/bot-gateway/interactions',
+      headers: { Authorization: `Bearer ${aliceJwt}` },
+      payload: {
+        type: 'button',
+        botId: bot.id,
+        conversationId: 'conv_plain_1',
+        messageId: promptMsg!.id,
+        customId: 'confirm_yes',
+      },
+    });
+    expect(btnClickRes.statusCode).toBe(201);
+    expect(await buttonCollectedPromise).toBe('confirm_yes');
+    expect(
+      userEphemeralInbox.some(
+        (m) => m.content === 'Button confirmed!' && m.ephemeral && m.targetUserId === 'user_alice'
+      )
+    ).toBe(true);
+  });
+
+  it('5-6. Enforces Permissions (403 without MANAGE_MESSAGES) and Rate Limits (100 req/s -> 429 + Retry-After)', async () => {
+    const { token } = await provisionInstalledBot(PermissionBits.SEND_MESSAGES);
+
+    // 5. Bot without MANAGE_MESSAGES attempts DELETE -> 403 Forbidden
+    const delRes = await app!.inject({
+      method: 'DELETE',
+      url: '/channels/conv_plain_1/messages/msg_any',
+      headers: { Authorization: `Bot ${token}` },
+    });
+    expect(delRes.statusCode).toBe(403);
+    expect(delRes.json().error.code).toBe('missing_permissions');
+
+    // 6. Rate Limit: Send 100 requests in rapid burst within 1s (capacity 50) -> verify 429 + Retry-After
+    const responses = await Promise.all(
+      Array.from({ length: 100 }, (_, i) =>
+        app!.inject({
+          method: 'POST',
+          url: '/channels/conv_plain_1/messages',
+          headers: { Authorization: `Bot ${token}` },
+          payload: { content: `Burst ${i}` },
+        })
+      )
+    );
+
+    const okCount = responses.filter((r) => r.statusCode === 201).length;
+    const rateLimited = responses.filter((r) => r.statusCode === 429);
+
+    expect(okCount).toBeGreaterThanOrEqual(50);
+    expect(okCount).toBeLessThanOrEqual(55);
+    expect(rateLimited.length).toBe(100 - okCount);
+    expect(rateLimited.length).toBeGreaterThanOrEqual(45);
+    expect(rateLimited[0].headers['retry-after']).toBeTruthy();
+    expect(rateLimited[0].headers['x-ratelimit-limit']).toBe('50');
+    expect(rateLimited[0].headers['x-ratelimit-remaining']).toBe('0');
+  });
+
+  it('7. E2E Encryption Rule: Bot receives [Encrypted] metadata only and cannot send into encrypted channel', async () => {
+    const { token } = await provisionInstalledBot(PermissionBits.ADMINISTRATOR);
+
+    sdkClient = new Client({
+      intents: [Intents.Guilds, Intents.GuildMessages, Intents.MessageContent],
+      baseUrl,
+    });
+
+    const receivedEncrypted = new Promise<{ content: string | null; encrypted: boolean; metadataOnly: boolean }>(
+      (resolve) => {
+        sdkClient!.on('messageCreate', (msg) => {
+          resolve({
+            content: msg.content,
+            encrypted: msg.encrypted,
+            metadataOnly: msg.metadataOnly,
+          });
+        });
+      }
+    );
+
+    await sdkClient.login(token);
+
+    await eventDispatcher.handlePlatformEvent('chat.message.created', {
+      messageId: 'msg_e2e_99',
+      conversationId: 'conv_e2e_locked',
+      spaceId: 'space_e2e_main',
+      senderId: 'user_alice',
+      bodyPreview: 'AES_GCM_SECRET_CIPHERTEXT_BLOB',
+      encrypted: true,
+    });
+
+    const observed = await receivedEncrypted;
+    expect(observed.encrypted).toBe(true);
+    expect(observed.metadataOnly).toBe(true);
+    expect(observed.content).toBe('[Encrypted]');
+    expect(observed.content).not.toContain('AES_GCM_SECRET_CIPHERTEXT_BLOB');
+
+    // Bot attempting to send into encrypted channel gets 403 channel_encrypted
+    const sendAttempt = await app!.inject({
+      method: 'POST',
+      url: '/channels/conv_e2e_locked/messages',
+      headers: { Authorization: `Bot ${token}` },
+      payload: { content: 'Injecting plaintext' },
+    });
+    expect(sendAttempt.statusCode).toBe(403);
+    expect(sendAttempt.json().error.code).toBe('channel_encrypted');
+  });
+
+  it('8. Webhook Fallback: Close WS -> send message -> Webhook endpoint receives event with HMAC signature', async () => {
+    const receivedWebhooks: Array<{ headers: http.IncomingHttpHeaders; body: any; raw: string }> = [];
+    webhookServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        receivedWebhooks.push({
+          headers: req.headers,
+          body: JSON.parse(raw),
+          raw,
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+
+    await new Promise<void>((resolve) => {
+      webhookServer!.listen(0, '127.0.0.1', () => resolve());
+    });
+    const port = (webhookServer.address() as { port: number }).port;
+    const webhookUrl = `http://127.0.0.1:${port}/bot-events`;
+    const webhookSecret = 'wh_e2e_signing_secret';
+
+    const { token } = await provisionInstalledBot(PermissionBits.SEND_MESSAGES);
+
+    // Connect SDK client, register webhook, then close WS
+    sdkClient = new Client({
+      intents: [Intents.Guilds, Intents.GuildMessages, Intents.MessageContent],
+      baseUrl,
+    });
+    await sdkClient.login(token);
+    await sdkClient.commands.setWebhook(webhookUrl, webhookSecret);
+    await sdkClient.destroy();
+    sdkClient = null;
+    await new Promise((r) => setTimeout(r, 60));
+
+    // User sends message while WS is closed -> Webhook receives MESSAGE_CREATE
+    await eventDispatcher.handlePlatformEvent('chat.message.created', {
+      messageId: 'u_msg_offline_1',
+      conversationId: 'conv_plain_1',
+      spaceId: 'space_e2e_main',
+      senderId: 'user_bob',
+      bodyPreview: 'Wake up bot via webhook',
+      encrypted: false,
+    });
+
+    expect(receivedWebhooks).toHaveLength(1);
+    expect(receivedWebhooks[0].headers['x-nebron-event']).toBe('MESSAGE_CREATE');
+    expect(receivedWebhooks[0].body.t).toBe('MESSAGE_CREATE');
+    expect(receivedWebhooks[0].body.d.content).toBe('Wake up bot via webhook');
+
+    const expectedHmac = crypto
+      .createHmac('sha256', webhookSecret)
+      .update(receivedWebhooks[0].raw)
+      .digest('hex');
+    expect(receivedWebhooks[0].headers['x-nebron-signature-256']).toBe(`sha256=${expectedHmac}`);
+  });
+});
