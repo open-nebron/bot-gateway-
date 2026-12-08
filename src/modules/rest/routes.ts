@@ -41,6 +41,7 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
 
       const limitResult = await rateLimiter.consume(bot.botId);
       rateLimiter.applyHeadersAndAssert(reply, limitResult);
+      await botsService.incrementStats(bot.botId, { apiCalls: 1 });
     });
 
     app.post(
@@ -83,6 +84,7 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
           botName: bot.name,
           botAvatarUrl: bot.avatarUrl,
         });
+        await botsService.incrementStats(bot.botId, { messageCount: 1 });
 
         return reply.status(201).send({ data: message });
       }

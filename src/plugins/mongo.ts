@@ -15,6 +15,8 @@ export interface BotDocument {
   webhookUrl?: string | null;
   webhookSecret?: string | null;
   teamMemberIds?: string[];
+  messageCount?: number;
+  apiCalls?: number;
   createdAt: Date;
   updatedAt?: Date;
 }

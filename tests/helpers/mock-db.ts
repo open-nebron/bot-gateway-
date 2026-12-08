@@ -71,7 +71,13 @@ class InMemoryCollection {
 
   async findOneAndUpdate(
     filter: Record<string, any>,
-    update: { $set?: Record<string, any>; $setOnInsert?: Record<string, any> },
+    update: {
+      $set?: Record<string, any>;
+      $setOnInsert?: Record<string, any>;
+      $inc?: Record<string, number>;
+      $addToSet?: Record<string, any>;
+      $pull?: Record<string, any>;
+    },
     options?: { upsert?: boolean; returnDocument?: 'before' | 'after' }
   ) {
     let idx = this.docs.findIndex((d) => matchesFilter(d, filter));
@@ -88,20 +94,42 @@ class InMemoryCollection {
     }
 
     const before = { ...this.docs[idx] };
-    this.docs[idx] = {
-      ...this.docs[idx],
-      ...(update.$set ?? {}),
-    };
+    const next = { ...this.docs[idx], ...(update.$set ?? {}) };
+    if (update.$inc) {
+      for (const [k, v] of Object.entries(update.$inc)) {
+        next[k] = (Number(next[k]) || 0) + v;
+      }
+    }
+    if (update.$addToSet) {
+      for (const [k, v] of Object.entries(update.$addToSet)) {
+        const arr = Array.isArray(next[k]) ? [...next[k]] : [];
+        if (!arr.includes(v)) arr.push(v);
+        next[k] = arr;
+      }
+    }
+    if (update.$pull) {
+      for (const [k, v] of Object.entries(update.$pull)) {
+        const arr = Array.isArray(next[k]) ? next[k] : [];
+        next[k] = arr.filter((item: any) => item !== v);
+      }
+    }
+    this.docs[idx] = next;
     return options?.returnDocument === 'before' ? before : this.docs[idx];
   }
 
   async updateOne(
     filter: Record<string, any>,
-    update: { $set?: Record<string, any> }
+    update: { $set?: Record<string, any>; $inc?: Record<string, number> }
   ) {
     const idx = this.docs.findIndex((d) => matchesFilter(d, filter));
     if (idx === -1) return { matchedCount: 0, modifiedCount: 0 };
-    this.docs[idx] = { ...this.docs[idx], ...(update.$set ?? {}) };
+    const next = { ...this.docs[idx], ...(update.$set ?? {}) };
+    if (update.$inc) {
+      for (const [k, v] of Object.entries(update.$inc)) {
+        next[k] = (Number(next[k]) || 0) + v;
+      }
+    }
+    this.docs[idx] = next;
     return { matchedCount: 1, modifiedCount: 1 };
   }
 

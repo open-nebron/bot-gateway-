@@ -1,6 +1,8 @@
 import type { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
+import { env } from '../../config/env.js';
 import { authenticateJwt } from '../../plugins/jwt.js';
+import type { BotGatewayHub } from '../gateway/hub.js';
 import { GatewayIntentBits, GatewayOpcode } from '../gateway/protocol.js';
 import { BotsService, defaultBotsService } from './service.js';
 
@@ -36,7 +38,22 @@ const webhookBodySchema = z.object({
   secret: z.string().min(8).max(128).nullable().optional(),
 });
 
-export function createBotsRoutes(service: BotsService = defaultBotsService): FastifyPluginAsync {
+const updateBotBodySchema = z.object({
+  name: z.string().trim().min(1).max(80).optional(),
+  description: z.string().trim().max(400).optional(),
+  avatarUrl: z.string().url().nullable().optional(),
+  flags: z.coerce.number().int().min(0).optional(),
+});
+
+const teamMemberBodySchema = z.object({
+  userId: z.string().trim().min(1).optional(),
+  username: z.string().trim().min(1).optional(),
+});
+
+export function createBotsRoutes(
+  service: BotsService = defaultBotsService,
+  gatewayHub?: BotGatewayHub
+): FastifyPluginAsync {
   return async (app: FastifyInstance) => {
     app.get(
       '/gateway/info',
@@ -238,6 +255,153 @@ export function createBotsRoutes(service: BotsService = defaultBotsService): Fas
             secret: body.secret,
           });
           return { bot };
+        }
+      );
+
+      authedApp.get(
+        '/bots/:id/manage',
+        {
+          schema: {
+            description: 'Get full bot details including webhook and team for authorized managers',
+            tags: ['Bots'],
+            security: [{ bearerAuth: [] }],
+          },
+        },
+        async (request) => {
+          const { id } = request.params as { id: string };
+          const bot = await service.getManageableBot(id, request.user!.userId);
+          return { bot };
+        }
+      );
+
+      authedApp.patch(
+        '/bots/:id',
+        {
+          schema: {
+            description: 'Update bot profile metadata and gateway intents',
+            tags: ['Bots'],
+            security: [{ bearerAuth: [] }],
+          },
+        },
+        async (request) => {
+          const { id } = request.params as { id: string };
+          const body = updateBotBodySchema.parse(request.body ?? {});
+          const bot = await service.updateBot({
+            botId: id,
+            actorUserId: request.user!.userId,
+            ...body,
+          });
+          return { bot };
+        }
+      );
+
+      authedApp.post(
+        '/bots/:id/token/regenerate',
+        {
+          schema: {
+            description: 'Regenerate a bot token, store only its SHA-256 hash, and return plaintext once',
+            tags: ['Bots'],
+            security: [{ bearerAuth: [] }],
+          },
+        },
+        async (request) => {
+          const { id } = request.params as { id: string };
+          return service.regenerateToken(id, request.user!.userId);
+        }
+      );
+
+      authedApp.delete(
+        '/bots/:id/commands/:name',
+        {
+          schema: {
+            description: 'Delete a registered slash command by name',
+            tags: ['Bots'],
+            security: [{ bearerAuth: [] }],
+          },
+        },
+        async (request, reply) => {
+          const { id, name } = request.params as { id: string; name: string };
+          await service.deleteCommand(id, request.user!.userId, name);
+          return reply.status(204).send();
+        }
+      );
+
+      authedApp.post(
+        '/bots/:id/team',
+        {
+          schema: {
+            description: 'Add a Nebron developer to the bot management team',
+            tags: ['Bots'],
+            security: [{ bearerAuth: [] }],
+          },
+        },
+        async (request) => {
+          const { id } = request.params as { id: string };
+          const body = teamMemberBodySchema.parse(request.body ?? {});
+          let targetUserId = body.userId;
+
+          if (!targetUserId && body.username) {
+            const cleanUsername = body.username.replace(/^@/, '');
+            const res = await fetch(
+              `${env.CORE_URL.replace(/\/+$/, '')}/users/username/${encodeURIComponent(cleanUsername)}`,
+              { signal: AbortSignal.timeout(3000) }
+            ).catch(() => null);
+            if (res && res.ok) {
+              const json = (await res.json()) as { userId?: string; id?: string; user?: { userId?: string; id?: string } };
+              targetUserId = json?.userId ?? json?.id ?? json?.user?.userId ?? json?.user?.id;
+            }
+          }
+
+          if (!targetUserId) {
+            throw new Error('Must provide a valid userId or resolvable username');
+          }
+
+          const bot = await service.addTeamMember(id, request.user!.userId, targetUserId);
+          return { bot };
+        }
+      );
+
+      authedApp.delete(
+        '/bots/:id/team/:memberId',
+        {
+          schema: {
+            description: 'Remove a developer from the bot management team',
+            tags: ['Bots'],
+            security: [{ bearerAuth: [] }],
+          },
+        },
+        async (request) => {
+          const { id, memberId } = request.params as { id: string; memberId: string };
+          const bot = await service.removeTeamMember(id, request.user!.userId, memberId);
+          return { bot };
+        }
+      );
+
+      authedApp.get(
+        '/bots/:id/analytics',
+        {
+          schema: {
+            description: 'Get bot message count, API calls, and WebSocket uptime metrics',
+            tags: ['Bots'],
+            security: [{ bearerAuth: [] }],
+          },
+        },
+        async (request) => {
+          const { id } = request.params as { id: string };
+          const bot = await service.getManageableBot(id, request.user!.userId);
+          const wsStats = gatewayHub?.getBotMetrics(id) ?? {
+            isOnline: false,
+            activeConnections: 0,
+            wsUptimeSeconds: 0,
+          };
+          return {
+            botId: id,
+            messageCount: bot.messageCount,
+            apiCalls: bot.apiCalls,
+            isOnline: wsStats.isOnline,
+            activeConnections: wsStats.activeConnections,
+            wsUptimeSeconds: wsStats.wsUptimeSeconds,
+          };
         }
       );
     });

@@ -30,6 +30,7 @@ export interface GatewayConnection {
   totalShards: number;
   seq: number;
   lastHeartbeatAt: number;
+  connectedAt: number;
   sessionId: string;
 }
 
@@ -55,6 +56,7 @@ export class BotGatewayHub {
   private wss: WebSocketServer | null = null;
   private sweepTimer: NodeJS.Timeout | null = null;
   private readonly connectionsByBot = new Map<string, Set<GatewayConnection>>();
+  private readonly closedUptimeMsByBot = new Map<string, number>();
   private serverAttached: Server | null = null;
   private readonly upgradeHandler: (
     request: IncomingMessage,
@@ -195,6 +197,7 @@ export class BotGatewayHub {
     shard: number,
     totalShards: number
   ): Promise<void> {
+    const now = Date.now();
     const conn: GatewayConnection = {
       id: crypto.randomUUID(),
       ws,
@@ -202,7 +205,8 @@ export class BotGatewayHub {
       shard,
       totalShards,
       seq: 0,
-      lastHeartbeatAt: Date.now(),
+      lastHeartbeatAt: now,
+      connectedAt: now,
       sessionId: crypto.randomBytes(12).toString('hex'),
     };
 
@@ -217,8 +221,13 @@ export class BotGatewayHub {
 
     const cleanup = () => {
       const set = this.connectionsByBot.get(bot.botId);
-      if (set) {
+      if (set && set.has(conn)) {
         set.delete(conn);
+        const elapsed = Math.max(0, Date.now() - conn.connectedAt);
+        this.closedUptimeMsByBot.set(
+          bot.botId,
+          (this.closedUptimeMsByBot.get(bot.botId) ?? 0) + elapsed
+        );
         if (set.size === 0) {
           this.connectionsByBot.delete(bot.botId);
         }
@@ -326,6 +335,28 @@ export class BotGatewayHub {
     if (ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(frame));
     }
+  }
+
+  public getBotMetrics(botId: string): {
+    isOnline: boolean;
+    activeConnections: number;
+    wsUptimeSeconds: number;
+  } {
+    const set = this.connectionsByBot.get(botId);
+    const active = set
+      ? Array.from(set).filter((c) => c.ws.readyState === WebSocket.OPEN)
+      : [];
+    const now = Date.now();
+    const activeMs = active.reduce(
+      (sum, c) => sum + Math.max(0, now - c.connectedAt),
+      0
+    );
+    const totalMs = (this.closedUptimeMsByBot.get(botId) ?? 0) + activeMs;
+    return {
+      isOnline: active.length > 0,
+      activeConnections: active.length,
+      wsUptimeSeconds: Math.floor(totalMs / 1000),
+    };
   }
 
   public getConnectionCount(botId?: string): number {

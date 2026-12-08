@@ -24,10 +24,13 @@ export interface SerializedBot {
   description: string;
   avatarUrl: string | null;
   ownerId: string;
+  teamMemberIds: string[];
   flags: number;
   isVerified: boolean;
   isBot: true;
   webhookUrl: string | null;
+  messageCount: number;
+  apiCalls: number;
   createdAt: string;
 }
 
@@ -38,10 +41,13 @@ export function serializeBot(doc: BotDocument): SerializedBot {
     description: doc.description,
     avatarUrl: doc.avatarUrl ?? null,
     ownerId: doc.ownerId,
+    teamMemberIds: Array.isArray(doc.teamMemberIds) ? doc.teamMemberIds : [doc.ownerId],
     flags: doc.flags,
     isVerified: Boolean(doc.isVerified),
     isBot: true,
     webhookUrl: doc.webhookUrl ?? null,
+    messageCount: doc.messageCount ?? 0,
+    apiCalls: doc.apiCalls ?? 0,
     createdAt: doc.createdAt instanceof Date ? doc.createdAt.toISOString() : String(doc.createdAt),
   };
 }
@@ -272,6 +278,122 @@ export class BotsService {
     );
 
     return serializeBot(updated!);
+  }
+
+  private async assertTeamAccess(botId: string, actorUserId: string): Promise<BotDocument> {
+    if (!ObjectId.isValid(botId)) {
+      throw new NotFoundError('Bot not found', 'bot_not_found');
+    }
+    const bot = await getBotsCollection(this.db()).findOne({ _id: new ObjectId(botId) });
+    if (!bot) {
+      throw new NotFoundError('Bot not found', 'bot_not_found');
+    }
+    const isTeam =
+      bot.ownerId === actorUserId || (bot.teamMemberIds ?? []).includes(actorUserId);
+    if (!isTeam) {
+      throw new ForbiddenError('Only the bot owner or team can manage this bot');
+    }
+    return bot;
+  }
+
+  async getManageableBot(botId: string, actorUserId: string): Promise<SerializedBot> {
+    const bot = await this.assertTeamAccess(botId, actorUserId);
+    return serializeBot(bot);
+  }
+
+  async updateBot(params: {
+    botId: string;
+    actorUserId: string;
+    name?: string;
+    description?: string;
+    avatarUrl?: string | null;
+    flags?: number;
+  }): Promise<SerializedBot> {
+    await this.assertTeamAccess(params.botId, params.actorUserId);
+    const $set: Partial<BotDocument> = { updatedAt: new Date() };
+    if (params.name !== undefined) $set.name = params.name.trim();
+    if (params.description !== undefined) $set.description = params.description.trim();
+    if (params.avatarUrl !== undefined) $set.avatarUrl = params.avatarUrl;
+    if (params.flags !== undefined) $set.flags = params.flags;
+
+    const updated = await getBotsCollection(this.db()).findOneAndUpdate(
+      { _id: new ObjectId(params.botId) },
+      { $set },
+      { returnDocument: 'after' }
+    );
+    return serializeBot(updated!);
+  }
+
+  async regenerateToken(botId: string, actorUserId: string): Promise<{ token: string; bot: SerializedBot }> {
+    await this.assertTeamAccess(botId, actorUserId);
+    const token = generateBotToken();
+    const updated = await getBotsCollection(this.db()).findOneAndUpdate(
+      { _id: new ObjectId(botId) },
+      {
+        $set: {
+          tokenHash: sha256Hex(token),
+          updatedAt: new Date(),
+        },
+      },
+      { returnDocument: 'after' }
+    );
+    return { token, bot: serializeBot(updated!) };
+  }
+
+  async deleteCommand(botId: string, actorUserId: string, name: string): Promise<void> {
+    await this.assertTeamAccess(botId, actorUserId);
+    const res = await getBotCommandsCollection(this.db()).deleteOne({
+      botId,
+      name: name.trim().toLowerCase(),
+    });
+    if (res.deletedCount === 0) {
+      throw new NotFoundError('Slash command not found', 'command_not_found');
+    }
+  }
+
+  async addTeamMember(botId: string, actorUserId: string, memberUserId: string): Promise<SerializedBot> {
+    await this.assertTeamAccess(botId, actorUserId);
+    const cleanId = memberUserId.trim();
+    const updated = await getBotsCollection(this.db()).findOneAndUpdate(
+      { _id: new ObjectId(botId) },
+      {
+        $addToSet: { teamMemberIds: cleanId } as any,
+        $set: { updatedAt: new Date() },
+      },
+      { returnDocument: 'after' }
+    );
+    return serializeBot(updated!);
+  }
+
+  async removeTeamMember(botId: string, actorUserId: string, memberUserId: string): Promise<SerializedBot> {
+    const bot = await this.assertTeamAccess(botId, actorUserId);
+    if (bot.ownerId === memberUserId) {
+      throw new ForbiddenError('Cannot remove the primary bot owner');
+    }
+    const updated = await getBotsCollection(this.db()).findOneAndUpdate(
+      { _id: new ObjectId(botId) },
+      {
+        $pull: { teamMemberIds: memberUserId } as any,
+        $set: { updatedAt: new Date() },
+      },
+      { returnDocument: 'after' }
+    );
+    return serializeBot(updated!);
+  }
+
+  async incrementStats(botId: string, deltas: { apiCalls?: number; messageCount?: number }): Promise<void> {
+    if (!ObjectId.isValid(botId)) return;
+    const $inc: Record<string, number> = {};
+    if (deltas.apiCalls) $inc.apiCalls = deltas.apiCalls;
+    if (deltas.messageCount) $inc.messageCount = deltas.messageCount;
+    if (Object.keys($inc).length === 0) return;
+
+    await getBotsCollection(this.db())
+      .updateOne(
+        { _id: new ObjectId(botId) },
+        { $inc } as any
+      )
+      .catch(() => {});
   }
 }
 
