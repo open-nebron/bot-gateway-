@@ -120,6 +120,17 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
         userId,
         roles: [roleId],
       }),
+      removeMemberRole: async (_spaceId, userId) => ({
+        userId,
+        roles: [],
+      }),
+      banMember: async () => {},
+      unbanMember: async () => {},
+      kickMember: async () => {},
+      timeoutMember: async (_spaceId, userId, _actorId, until) => ({
+        userId,
+        timeoutUntil: until,
+      }),
       openBotModal: async () => {},
       installBotInSpace: async (p) => ({
         spaceId: p.spaceId,

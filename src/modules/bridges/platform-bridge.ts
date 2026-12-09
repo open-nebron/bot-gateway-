@@ -65,6 +65,32 @@ export interface PlatformBridge {
     roleId: string,
     actorId: string
   ): Promise<Record<string, unknown>>;
+  removeMemberRole(
+    spaceId: string,
+    userId: string,
+    roleId: string,
+    actorId: string
+  ): Promise<Record<string, unknown>>;
+  banMember(
+    spaceId: string,
+    userId: string,
+    actorId: string,
+    reason?: string | null
+  ): Promise<void>;
+  unbanMember(spaceId: string, userId: string, actorId: string): Promise<void>;
+  kickMember(
+    spaceId: string,
+    userId: string,
+    actorId: string,
+    reason?: string | null
+  ): Promise<void>;
+  timeoutMember(
+    spaceId: string,
+    userId: string,
+    actorId: string,
+    communicationDisabledUntil: string | null,
+    reason?: string | null
+  ): Promise<Record<string, unknown>>;
   openBotModal(payload: BotModalPayload): Promise<void>;
   installBotInSpace(params: {
     spaceId: string;
@@ -261,6 +287,110 @@ export class HttpPlatformBridge implements PlatformBridge {
     );
     if (!res.ok) {
       await parseErrorAndThrow(res, 'Failed to assign member role');
+    }
+    const json = (await res.json()) as { member?: Record<string, unknown> };
+    return json.member ?? {};
+  }
+
+  async removeMemberRole(
+    spaceId: string,
+    userId: string,
+    roleId: string,
+    actorId: string
+  ): Promise<Record<string, unknown>> {
+    const res = await fetch(
+      `${this.spacesUrl}/internal/spaces/${encodeURIComponent(spaceId)}/members/${encodeURIComponent(userId)}/roles/${encodeURIComponent(roleId)}`,
+      {
+        method: 'DELETE',
+        headers: this.headers(),
+        body: JSON.stringify({ actorId }),
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    if (!res.ok) {
+      await parseErrorAndThrow(res, 'Failed to remove member role');
+    }
+    const json = (await res.json()) as { member?: Record<string, unknown> };
+    return json.member ?? {};
+  }
+
+  async banMember(
+    spaceId: string,
+    userId: string,
+    actorId: string,
+    reason?: string | null
+  ): Promise<void> {
+    const res = await fetch(
+      `${this.spacesUrl}/internal/spaces/${encodeURIComponent(spaceId)}/bans/${encodeURIComponent(userId)}`,
+      {
+        method: 'PUT',
+        headers: this.headers(),
+        body: JSON.stringify({ actorId, reason: reason ?? null }),
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    if (!res.ok) {
+      await parseErrorAndThrow(res, 'Failed to ban member');
+    }
+  }
+
+  async unbanMember(spaceId: string, userId: string, actorId: string): Promise<void> {
+    const res = await fetch(
+      `${this.spacesUrl}/internal/spaces/${encodeURIComponent(spaceId)}/bans/${encodeURIComponent(userId)}`,
+      {
+        method: 'DELETE',
+        headers: this.headers(),
+        body: JSON.stringify({ actorId }),
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    if (!res.ok && res.status !== 204) {
+      await parseErrorAndThrow(res, 'Failed to unban member');
+    }
+  }
+
+  async kickMember(
+    spaceId: string,
+    userId: string,
+    actorId: string,
+    reason?: string | null
+  ): Promise<void> {
+    const res = await fetch(
+      `${this.spacesUrl}/internal/spaces/${encodeURIComponent(spaceId)}/members/${encodeURIComponent(userId)}`,
+      {
+        method: 'DELETE',
+        headers: this.headers(),
+        body: JSON.stringify({ actorId, reason: reason ?? null }),
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    if (!res.ok && res.status !== 204) {
+      await parseErrorAndThrow(res, 'Failed to kick member');
+    }
+  }
+
+  async timeoutMember(
+    spaceId: string,
+    userId: string,
+    actorId: string,
+    communicationDisabledUntil: string | null,
+    reason?: string | null
+  ): Promise<Record<string, unknown>> {
+    const res = await fetch(
+      `${this.spacesUrl}/internal/spaces/${encodeURIComponent(spaceId)}/members/${encodeURIComponent(userId)}`,
+      {
+        method: 'PATCH',
+        headers: this.headers(),
+        body: JSON.stringify({
+          actorId,
+          communication_disabled_until: communicationDisabledUntil,
+          reason: reason ?? null,
+        }),
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    if (!res.ok) {
+      await parseErrorAndThrow(res, 'Failed to update member timeout');
     }
     const json = (await res.json()) as { member?: Record<string, unknown> };
     return json.member ?? {};

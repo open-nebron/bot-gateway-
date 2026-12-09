@@ -48,6 +48,17 @@ function createStubBridge(overrides: Partial<PlatformBridge> = {}): PlatformBrid
       userId,
       roles: [roleId],
     })),
+    removeMemberRole: vi.fn(async (_spaceId, userId) => ({
+      userId,
+      roles: [],
+    })),
+    banMember: vi.fn(async () => {}),
+    unbanMember: vi.fn(async () => {}),
+    kickMember: vi.fn(async () => {}),
+    timeoutMember: vi.fn(async (_spaceId, userId, _actorId, until) => ({
+      userId,
+      timeoutUntil: until,
+    })),
     openBotModal: vi.fn(async () => {}),
     installBotInSpace: vi.fn(async (p) => ({
       spaceId: p.spaceId,
@@ -270,5 +281,139 @@ describe('bot-gateway REST API, BigInt permissions, E2E rule, and rate limits', 
     expect(limited.statusCode).toBe(429);
     expect(limited.headers['retry-after']).toBeTruthy();
     expect(limited.headers['x-ratelimit-remaining']).toBe('0');
+  });
+
+  it('enforces moderation and role permissions across ban, unban, kick, timeout, and role removal routes', async () => {
+    app = await buildApp({
+      db,
+      botsService,
+      bridge,
+      rateLimiter: new BotTokenBucketLimiter({ redis: null, capacity: 50 }),
+    });
+
+    const { bot, token } = await botsService.createBot({
+      ownerId: 'owner_mod',
+      name: 'ModBot',
+    });
+    await botsService.installBot({
+      botId: bot.id,
+      targetId: 'space_1',
+      targetType: 'space',
+      permissions: serializePermissions(PermissionBits.SEND_MESSAGES),
+      installedBy: 'owner_mod',
+    });
+
+    // Without moderation permissions -> 403
+    expect(
+      (
+        await app.inject({
+          method: 'PUT',
+          url: '/spaces/space_1/bans/user_2',
+          headers: { Authorization: `Bot ${token}` },
+          payload: { reason: 'Spam' },
+        })
+      ).statusCode
+    ).toBe(403);
+    expect(
+      (
+        await app.inject({
+          method: 'DELETE',
+          url: '/spaces/space_1/bans/user_2',
+          headers: { Authorization: `Bot ${token}` },
+        })
+      ).statusCode
+    ).toBe(403);
+    expect(
+      (
+        await app.inject({
+          method: 'DELETE',
+          url: '/spaces/space_1/members/user_2',
+          headers: { Authorization: `Bot ${token}` },
+        })
+      ).statusCode
+    ).toBe(403);
+    expect(
+      (
+        await app.inject({
+          method: 'PATCH',
+          url: '/spaces/space_1/members/user_2',
+          headers: { Authorization: `Bot ${token}` },
+          payload: { communication_disabled_until: new Date(Date.now() + 60_000).toISOString() },
+        })
+      ).statusCode
+    ).toBe(403);
+    expect(
+      (
+        await app.inject({
+          method: 'DELETE',
+          url: '/spaces/space_1/members/user_2/roles/role_mod',
+          headers: { Authorization: `Bot ${token}` },
+        })
+      ).statusCode
+    ).toBe(403);
+
+    // Grant BAN_MEMBERS | KICK_MEMBERS | MUTE_MEMBERS | MANAGE_ROLES
+    await botsService.installBot({
+      botId: bot.id,
+      targetId: 'space_1',
+      targetType: 'space',
+      permissions: serializePermissions(
+        PermissionBits.BAN_MEMBERS |
+          PermissionBits.KICK_MEMBERS |
+          PermissionBits.MUTE_MEMBERS |
+          PermissionBits.MANAGE_ROLES
+      ),
+      installedBy: 'owner_mod',
+    });
+
+    const until = new Date(Date.now() + 3600_000).toISOString();
+    const timeoutRes = await app.inject({
+      method: 'PATCH',
+      url: '/spaces/space_1/members/user_2',
+      headers: { Authorization: `Bot ${token}` },
+      payload: { communication_disabled_until: until, reason: 'Muted' },
+    });
+    expect(timeoutRes.statusCode).toBe(200);
+    expect(timeoutRes.json().member.timeoutUntil).toBe(until);
+
+    const clearTimeoutRes = await app.inject({
+      method: 'PATCH',
+      url: '/spaces/space_1/members/user_2',
+      headers: { Authorization: `Bot ${token}` },
+      payload: { communication_disabled_until: null },
+    });
+    expect(clearTimeoutRes.statusCode).toBe(200);
+    expect(clearTimeoutRes.json().member.timeoutUntil).toBeNull();
+
+    const removeRoleRes = await app.inject({
+      method: 'DELETE',
+      url: '/spaces/space_1/members/user_2/roles/role_mod',
+      headers: { Authorization: `Bot ${token}` },
+    });
+    expect(removeRoleRes.statusCode).toBe(200);
+    expect(removeRoleRes.json().member.roles).toEqual([]);
+
+    const kickRes = await app.inject({
+      method: 'DELETE',
+      url: '/spaces/space_1/members/user_2',
+      headers: { Authorization: `Bot ${token}` },
+      payload: { reason: 'Rule violation' },
+    });
+    expect(kickRes.statusCode).toBe(204);
+
+    const banRes = await app.inject({
+      method: 'PUT',
+      url: '/spaces/space_1/bans/user_2',
+      headers: { Authorization: `Bot ${token}` },
+      payload: { reason: 'Spamming' },
+    });
+    expect(banRes.statusCode).toBe(200);
+
+    const unbanRes = await app.inject({
+      method: 'DELETE',
+      url: '/spaces/space_1/bans/user_2',
+      headers: { Authorization: `Bot ${token}` },
+    });
+    expect(unbanRes.statusCode).toBe(204);
   });
 });

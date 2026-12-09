@@ -71,6 +71,11 @@ describe('Stage BOTS-5: Dashboard management, token regen, team, command delete 
       addBotReaction: vi.fn(async () => {}),
       createBotThread: vi.fn(async () => ({})),
       addMemberRole: vi.fn(async () => ({})),
+      removeMemberRole: vi.fn(async () => ({})),
+      banMember: vi.fn(async () => {}),
+      unbanMember: vi.fn(async () => {}),
+      kickMember: vi.fn(async () => {}),
+      timeoutMember: vi.fn(async () => ({})),
       openBotModal: vi.fn(async () => {}),
       installBotInSpace: vi.fn(async (p) => ({
         spaceId: p.spaceId,

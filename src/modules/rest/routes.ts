@@ -187,6 +187,154 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
       }
     );
 
+    app.delete(
+      '/spaces/:id/members/:userId/roles/:roleId',
+      {
+        schema: {
+          description: 'Remove a role from a Space member (requires MANAGE_ROLES)',
+          tags: ['Moderation'],
+          security: [{ botToken: [] }],
+        },
+      },
+      async (request) => {
+        const { id, userId, roleId } = request.params as {
+          id: string;
+          userId: string;
+          roleId: string;
+        };
+        const bot = request.bot!;
+
+        await assertSpacePermission({
+          db: resolveDb(),
+          botId: bot.botId,
+          spaceId: id,
+          requiredBit: PermissionBits.MANAGE_ROLES,
+        });
+
+        const member = await bridge.removeMemberRole(id, userId, roleId, bot.botId);
+        return { member };
+      }
+    );
+
+    app.put(
+      '/spaces/:id/bans/:userId',
+      {
+        schema: {
+          description: 'Ban a user from a Space (requires BAN_MEMBERS)',
+          tags: ['Moderation'],
+          security: [{ botToken: [] }],
+        },
+      },
+      async (request, reply) => {
+        const { id, userId } = request.params as { id: string; userId: string };
+        const body = z
+          .object({ reason: z.string().max(500).nullable().optional() })
+          .parse(request.body ?? {});
+        const bot = request.bot!;
+
+        await assertSpacePermission({
+          db: resolveDb(),
+          botId: bot.botId,
+          spaceId: id,
+          requiredBit: PermissionBits.BAN_MEMBERS,
+        });
+
+        await bridge.banMember(id, userId, bot.botId, body.reason ?? null);
+        return reply.status(200).send({ banned: true, userId });
+      }
+    );
+
+    app.delete(
+      '/spaces/:id/bans/:userId',
+      {
+        schema: {
+          description: 'Unban a user in a Space (requires BAN_MEMBERS)',
+          tags: ['Moderation'],
+          security: [{ botToken: [] }],
+        },
+      },
+      async (request, reply) => {
+        const { id, userId } = request.params as { id: string; userId: string };
+        const bot = request.bot!;
+
+        await assertSpacePermission({
+          db: resolveDb(),
+          botId: bot.botId,
+          spaceId: id,
+          requiredBit: PermissionBits.BAN_MEMBERS,
+        });
+
+        await bridge.unbanMember(id, userId, bot.botId);
+        return reply.status(204).send();
+      }
+    );
+
+    app.delete(
+      '/spaces/:id/members/:userId',
+      {
+        schema: {
+          description: 'Kick a user from a Space (requires KICK_MEMBERS)',
+          tags: ['Moderation'],
+          security: [{ botToken: [] }],
+        },
+      },
+      async (request, reply) => {
+        const { id, userId } = request.params as { id: string; userId: string };
+        const body = z
+          .object({ reason: z.string().max(500).nullable().optional() })
+          .parse(request.body ?? {});
+        const query = (request.query as { reason?: string }) ?? {};
+        const bot = request.bot!;
+
+        await assertSpacePermission({
+          db: resolveDb(),
+          botId: bot.botId,
+          spaceId: id,
+          requiredBit: PermissionBits.KICK_MEMBERS,
+        });
+
+        await bridge.kickMember(id, userId, bot.botId, body.reason ?? query.reason ?? null);
+        return reply.status(204).send();
+      }
+    );
+
+    app.patch(
+      '/spaces/:id/members/:userId',
+      {
+        schema: {
+          description: 'Timeout or clear timeout for a Space member (requires MUTE_MEMBERS)',
+          tags: ['Moderation'],
+          security: [{ botToken: [] }],
+        },
+      },
+      async (request) => {
+        const { id, userId } = request.params as { id: string; userId: string };
+        const body = z
+          .object({
+            communication_disabled_until: z.string().datetime({ offset: true }).nullable(),
+            reason: z.string().max(500).nullable().optional(),
+          })
+          .parse(request.body ?? {});
+        const bot = request.bot!;
+
+        await assertSpacePermission({
+          db: resolveDb(),
+          botId: bot.botId,
+          spaceId: id,
+          requiredBit: PermissionBits.MUTE_MEMBERS,
+        });
+
+        const member = await bridge.timeoutMember(
+          id,
+          userId,
+          bot.botId,
+          body.communication_disabled_until,
+          body.reason ?? null
+        );
+        return { member };
+      }
+    );
+
     app.post(
       '/channels/:id/typing',
       {
