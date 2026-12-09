@@ -90,6 +90,8 @@ describe('Stage BOTS-3: Interactions, Ephemeral Replies, Modals, and Slash Comma
       editBotMessage: vi.fn(async () => ({})),
       deleteMessage: vi.fn(async () => {}),
       triggerTyping: vi.fn(async () => {}),
+      addBotReaction: vi.fn(async () => {}),
+      createBotThread: vi.fn(async () => ({})),
       addMemberRole: vi.fn(async () => ({})),
       openBotModal: vi.fn(async () => {}),
       installBotInSpace: vi.fn(async (p) => ({

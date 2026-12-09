@@ -40,11 +40,14 @@ export interface BotCommandOption {
   required?: boolean;
 }
 
+export type BotCommandType = 'slash' | 'message_context' | 'user_context';
+
 export interface BotCommandDocument {
   _id?: ObjectId;
   botId: string;
   name: string;
   description: string;
+  type?: BotCommandType;
   options: BotCommandOption[];
   defaultMemberPermissions: string;
   createdAt?: Date;

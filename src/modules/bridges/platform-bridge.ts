@@ -48,6 +48,17 @@ export interface PlatformBridge {
   ): Promise<Record<string, unknown>>;
   deleteMessage(conversationId: string, messageId: string): Promise<void>;
   triggerTyping(conversationId: string, botId: string): Promise<void>;
+  addBotReaction(
+    conversationId: string,
+    messageId: string,
+    emoji: string,
+    botId: string
+  ): Promise<void>;
+  createBotThread(
+    conversationId: string,
+    messageId: string,
+    payload: { senderId: string; name: string; autoArchive?: number }
+  ): Promise<Record<string, unknown>>;
   addMemberRole(
     spaceId: string,
     userId: string,
@@ -190,6 +201,47 @@ export class HttpPlatformBridge implements PlatformBridge {
     if (!res.ok && res.status !== 204) {
       await parseErrorAndThrow(res, 'Failed to trigger typing indicator');
     }
+  }
+
+  async addBotReaction(
+    conversationId: string,
+    messageId: string,
+    emoji: string,
+    botId: string
+  ): Promise<void> {
+    const res = await fetch(
+      `${this.chatUrl}/internal/bot/channels/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/reactions/${encodeURIComponent(emoji)}`,
+      {
+        method: 'PUT',
+        headers: this.headers(),
+        body: JSON.stringify({ senderId: botId }),
+        signal: AbortSignal.timeout(3000),
+      }
+    );
+    if (!res.ok && res.status !== 204) {
+      await parseErrorAndThrow(res, 'Failed to add bot reaction');
+    }
+  }
+
+  async createBotThread(
+    conversationId: string,
+    messageId: string,
+    payload: { senderId: string; name: string; autoArchive?: number }
+  ): Promise<Record<string, unknown>> {
+    const res = await fetch(
+      `${this.chatUrl}/internal/bot/channels/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/threads`,
+      {
+        method: 'POST',
+        headers: this.headers(),
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    if (!res.ok) {
+      await parseErrorAndThrow(res, 'Failed to create thread');
+    }
+    const json = (await res.json()) as { thread?: Record<string, unknown> };
+    return json.thread ?? {};
   }
 
   async addMemberRole(

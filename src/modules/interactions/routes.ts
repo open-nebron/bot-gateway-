@@ -32,13 +32,38 @@ export interface StoredInteraction {
   userId: string;
   conversationId: string;
   spaceId: string | null;
-  type: 'clickable' | 'dropdown' | 'trigger' | 'form_submit' | 'button' | 'select' | 'command' | 'modal_submit';
+  type:
+    | 'clickable'
+    | 'dropdown'
+    | 'trigger'
+    | 'form_submit'
+    | 'context_message'
+    | 'context_user'
+    | 'message_context'
+    | 'user_context'
+    | 'button'
+    | 'select'
+    | 'command'
+    | 'modal_submit';
   expiresAt: number;
 }
 
 const createInteractionBodySchema = z.object({
   type: z.union([
-    z.enum(['clickable', 'dropdown', 'trigger', 'form_submit', 'button', 'select', 'command', 'modal_submit']),
+    z.enum([
+      'clickable',
+      'dropdown',
+      'trigger',
+      'form_submit',
+      'context_message',
+      'context_user',
+      'message_context',
+      'user_context',
+      'button',
+      'select',
+      'command',
+      'modal_submit',
+    ]),
     z.literal(2),
     z.literal(3),
     z.literal(5),
@@ -47,6 +72,8 @@ const createInteractionBodySchema = z.object({
   conversationId: z.string().min(1),
   spaceId: z.string().nullable().optional(),
   messageId: z.string().optional(),
+  targetMessageId: z.string().optional(),
+  targetUserId: z.string().optional(),
   id: z.string().max(128).optional(),
   customId: z.string().max(128).optional(),
   values: z.array(z.string().max(200)).max(25).optional(),
@@ -81,6 +108,10 @@ function normalizeInteractionType(
     | 'dropdown'
     | 'trigger'
     | 'form_submit'
+    | 'context_message'
+    | 'context_user'
+    | 'message_context'
+    | 'user_context'
     | 'button'
     | 'select'
     | 'command'
@@ -88,7 +119,7 @@ function normalizeInteractionType(
     | 2
     | 3
     | 5
-): 'clickable' | 'dropdown' | 'trigger' | 'form_submit' | 'button' | 'select' | 'command' | 'modal_submit' {
+): StoredInteraction['type'] {
   if (raw === 2) return 'trigger';
   if (raw === 3) return 'clickable';
   if (raw === 5) return 'form_submit';
@@ -253,6 +284,8 @@ export function createInteractionsRoutes(deps: InteractionRouteDeps): FastifyPlu
 
       const targetId = body.id ?? body.customId ?? null;
       const triggerName = body.triggerName ?? body.commandName ?? null;
+      const targetMessageId = body.targetMessageId ?? body.messageId ?? null;
+      const targetUserId = body.targetUserId ?? null;
 
       await deps.eventDispatcher.handlePlatformEvent('bot.interaction.created', {
         interactionId,
@@ -261,7 +294,9 @@ export function createInteractionsRoutes(deps: InteractionRouteDeps): FastifyPlu
         spaceId: stored.spaceId,
         channelId: body.conversationId,
         conversationId: body.conversationId,
-        messageId: body.messageId ?? null,
+        messageId: targetMessageId,
+        targetMessageId,
+        targetUserId,
         userId,
         type: normalizedType,
         data: {
@@ -270,6 +305,8 @@ export function createInteractionsRoutes(deps: InteractionRouteDeps): FastifyPlu
           values: body.values ?? [],
           triggerName,
           commandName: triggerName,
+          targetMessageId,
+          targetUserId,
           options: body.options ?? {},
           fields: body.fields ?? {},
           parentInteractionId: body.parentInteractionId ?? null,
@@ -363,6 +400,7 @@ export function createInteractionsRoutes(deps: InteractionRouteDeps): FastifyPlu
             botAvatarUrl: bot?.avatarUrl ?? null,
             name: c.name,
             description: c.description,
+            type: c.type ?? 'slash',
             options: c.options ?? [],
           };
         });

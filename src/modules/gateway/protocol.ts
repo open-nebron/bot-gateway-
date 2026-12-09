@@ -1,6 +1,7 @@
 export const GatewayOpcode = {
   DISPATCH: 0,
   HEARTBEAT: 1,
+  PRESENCE_UPDATE: 3,
   HELLO: 10,
   HEARTBEAT_ACK: 11,
 } as const;
@@ -13,6 +14,7 @@ export const GatewayIntentBits = {
   DIRECT_MESSAGES: 1 << 4, // 16
   GUILD_MESSAGE_REACTIONS: 1 << 5, // 32
   INTERACTIONS: 1 << 6, // 64
+  VOICE_CONNECT: 1 << 7, // 128
 } as const;
 
 export type GatewayEventName =
@@ -22,7 +24,8 @@ export type GatewayEventName =
   | 'MESSAGE_DELETE'
   | 'GUILD_MEMBER_ADD'
   | 'GUILD_MEMBER_REMOVE'
-  | 'INTERACTION_CREATE';
+  | 'INTERACTION_CREATE'
+  | 'ACTION_TRIGGERED';
 
 export interface GatewayFrame<T = unknown> {
   op: number;

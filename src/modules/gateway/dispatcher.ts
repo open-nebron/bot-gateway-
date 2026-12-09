@@ -214,9 +214,15 @@ export class BotEventDispatcher {
         if (!bot) return 0;
 
         const spaceId = typeof payload.spaceId === 'string' && payload.spaceId ? payload.spaceId : null;
+        const actionType = typeof payload.type === 'string' ? payload.type : '';
+        const isContextAction =
+          actionType === 'context_message' ||
+          actionType === 'context_user' ||
+          actionType === 'message_context' ||
+          actionType === 'user_context';
         const outcome = await this.hub.dispatchToBot({
           botId,
-          event: 'INTERACTION_CREATE',
+          event: isContextAction ? 'ACTION_TRIGGERED' : 'INTERACTION_CREATE',
           spaceId,
           data: payload,
           botDoc: bot,

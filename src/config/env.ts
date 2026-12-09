@@ -28,6 +28,10 @@ const envSchema = z
     BOT_DASHBOARD_URL: z.string().url().default('http://localhost:3001'),
     BOT_REST_RATE_LIMIT: z.coerce.number().int().positive().default(50),
     BOT_WS_EVENTS_PER_MINUTE: z.coerce.number().int().positive().default(120),
+    LIVEKIT_PUBLIC_URL: z.string().min(1).default('ws://localhost:7880'),
+    LIVEKIT_API_KEY: z.string().min(1).default('devkey'),
+    LIVEKIT_API_SECRET: z.string().min(1).default('secret'),
+    LIVEKIT_TOKEN_TTL_SECONDS: z.coerce.number().int().positive().default(3600),
   })
   .refine(
     (data) => {

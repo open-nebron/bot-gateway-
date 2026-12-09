@@ -38,6 +38,12 @@ function createStubBridge(overrides: Partial<PlatformBridge> = {}): PlatformBrid
     })),
     deleteMessage: vi.fn(async () => {}),
     triggerTyping: vi.fn(async () => {}),
+    addBotReaction: vi.fn(async () => {}),
+    createBotThread: vi.fn(async (_cid, _mid, p) => ({
+      threadConversationId: 'thread_1',
+      title: p.name,
+      autoArchiveMinutes: p.autoArchive ?? 1440,
+    })),
     addMemberRole: vi.fn(async (_spaceId, userId, roleId) => ({
       userId,
       roles: [roleId],

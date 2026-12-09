@@ -1,12 +1,15 @@
 import type { FastifyInstance, FastifyPluginAsync } from 'fastify';
+import { SignJWT } from 'jose';
 import type { Db } from 'mongodb';
 import { z } from 'zod';
 import { PermissionBits } from '@nebron/permissions';
+import { env } from '../../config/env.js';
 import { getDb } from '../../plugins/mongo.js';
 import { BotTokenBucketLimiter } from '../../plugins/rate-limit.js';
-import { BadRequestError } from '../../utils/errors.js';
+import { BadRequestError, ForbiddenError } from '../../utils/errors.js';
 import { BotsService, defaultBotsService } from '../bots/service.js';
 import { defaultPlatformBridge, type PlatformBridge } from '../bridges/platform-bridge.js';
+import { GatewayIntentBits, hasIntent } from '../gateway/protocol.js';
 import { assertChannelPermission, assertSpacePermission } from '../permissions/guard.js';
 
 const sendMessageBodySchema = z.object({
@@ -208,6 +211,148 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
         await bridge.triggerTyping(id, bot.botId);
         return reply.status(204).send();
       }
+    );
+
+    app.put(
+      '/channels/:id/messages/:msgId/reactions/:emoji',
+      {
+        schema: {
+          description: 'Add a reaction from the bot to a message',
+          tags: ['REST'],
+          security: [{ botToken: [] }],
+        },
+      },
+      async (request, reply) => {
+        const { id, msgId, emoji } = request.params as {
+          id: string;
+          msgId: string;
+          emoji: string;
+        };
+        const bot = request.bot!;
+
+        await assertChannelPermission({
+          db: resolveDb(),
+          bridge,
+          botId: bot.botId,
+          channelId: id,
+          requiredBit: PermissionBits.ADD_REACTIONS,
+        });
+
+        await bridge.addBotReaction(id, msgId, decodeURIComponent(emoji), bot.botId);
+        return reply.status(204).send();
+      }
+    );
+
+    app.post(
+      '/channels/:id/messages/:msgId/threads',
+      {
+        schema: {
+          description: 'Start a thread from a message in a channel',
+          tags: ['REST'],
+          security: [{ botToken: [] }],
+        },
+      },
+      async (request, reply) => {
+        const { id, msgId } = request.params as { id: string; msgId: string };
+        const body = z
+          .object({
+            name: z.string().trim().min(1).max(100),
+            autoArchive: z.coerce.number().int().min(60).max(10080).optional().default(1440),
+          })
+          .parse(request.body ?? {});
+
+        const bot = request.bot!;
+        await assertChannelPermission({
+          db: resolveDb(),
+          bridge,
+          botId: bot.botId,
+          channelId: id,
+          requiredBit: PermissionBits.SEND_MESSAGES,
+        });
+
+        const thread = await bridge.createBotThread(id, msgId, {
+          senderId: bot.botId,
+          name: body.name,
+          autoArchive: body.autoArchive,
+        });
+        return reply.status(201).send({ thread });
+      }
+    );
+
+    app.post(
+      '/channels/:id/voice/join',
+      {
+        schema: {
+          description: 'Generate a LiveKit voice access token for the bot to stream 48kHz PCM audio',
+          tags: ['Voice'],
+          security: [{ botToken: [] }],
+        },
+      },
+      async (request) => {
+        const { id } = request.params as { id: string };
+        const bot = request.bot!;
+
+        if (!hasIntent(bot.flags ?? 0, GatewayIntentBits.VOICE_CONNECT)) {
+          throw new ForbiddenError(
+            'Bot lacks the voice.connect scope (GatewayIntentBits.VOICE_CONNECT)',
+            'missing_scope'
+          );
+        }
+
+        await assertChannelPermission({
+          db: resolveDb(),
+          bridge,
+          botId: bot.botId,
+          channelId: id,
+          requiredBit: PermissionBits.CONNECT,
+        });
+
+        const roomName = `space-voice-${id}`;
+        const identity = `bot:${bot.botId}`;
+        const nowSec = Math.floor(Date.now() / 1000);
+        const secretKey = new TextEncoder().encode(env.LIVEKIT_API_SECRET);
+
+        const token = await new SignJWT({
+          name: bot.name,
+          metadata: JSON.stringify({ isBot: true, botId: bot.botId }),
+          video: {
+            roomJoin: true,
+            room: roomName,
+            canPublish: true,
+            canSubscribe: true,
+            canPublishData: true,
+          },
+        })
+          .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
+          .setIssuer(env.LIVEKIT_API_KEY)
+          .setSubject(identity)
+          .setJti(identity)
+          .setNotBefore(nowSec)
+          .setExpirationTime(nowSec + env.LIVEKIT_TOKEN_TTL_SECONDS)
+          .sign(secretKey);
+
+        return {
+          token,
+          livekitUrl: env.LIVEKIT_PUBLIC_URL,
+          roomName,
+          channelId: id,
+          codec: 'pcm',
+          sampleRate: 48000,
+          channels: 2,
+        };
+      }
+    );
+
+    app.post(
+      '/channels/:id/voice/leave',
+      {
+        schema: {
+          description: 'Leave a voice channel audio session',
+          tags: ['Voice'],
+          security: [{ botToken: [] }],
+        },
+      },
+      async () => ({ ok: true })
     );
   };
 }

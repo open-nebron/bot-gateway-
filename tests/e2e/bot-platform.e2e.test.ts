@@ -108,6 +108,14 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
       }),
       deleteMessage: async () => {},
       triggerTyping: async () => {},
+      addBotReaction: async () => {},
+      createBotThread: async (conversationId, parentMessageId, payload) => ({
+        threadConversationId: `thread_${parentMessageId}`,
+        parentConversationId: conversationId,
+        parentMessageId,
+        title: payload.name,
+        autoArchiveMinutes: payload.autoArchive ?? 1440,
+      }),
       addMemberRole: async (_spaceId, userId, roleId) => ({
         userId,
         roles: [roleId],
@@ -477,5 +485,106 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
       .update(receivedWebhooks[0].raw)
       .digest('hex');
     expect(receivedWebhooks[0].headers['x-nebron-signature-256']).toBe(`sha256=${expectedHmac}`);
+  });
+
+  it('9. Stage 2 Features: Context Menus (ACTION_TRIGGERED), Reactions, Threads, Presence (Op 3), and Voice PCM Stream', async () => {
+    const { bot, token } = await provisionInstalledBot(
+      PermissionBits.VIEW_CHANNEL |
+        PermissionBits.SEND_MESSAGES |
+        PermissionBits.ADD_REACTIONS |
+        PermissionBits.CONNECT
+    );
+    await botsService.updateBot({
+      botId: bot.id,
+      actorUserId: 'user_alice',
+      flags:
+        GatewayIntentBits.GUILDS |
+        GatewayIntentBits.GUILD_MESSAGES |
+        GatewayIntentBits.MESSAGE_CONTENT |
+        GatewayIntentBits.INTERACTIONS |
+        GatewayIntentBits.VOICE_CONNECT,
+    });
+
+    const aliceJwt = await signUserJwt('user_alice');
+
+    const regCtxRes = await app!.inject({
+      method: 'PUT',
+      url: `/bots/${bot.id}/commands`,
+      headers: { Authorization: `Bearer ${aliceJwt}` },
+      payload: {
+        name: 'quote_message',
+        description: 'Quote selected message',
+        type: 'message_context',
+      },
+    });
+    expect(regCtxRes.statusCode).toBe(200);
+    expect(regCtxRes.json().command.type).toBe('message_context');
+
+    const cmdsRes = await app!.inject({
+      method: 'GET',
+      url: '/channels/conv_plain_1/commands',
+      headers: { Authorization: `Bearer ${aliceJwt}` },
+    });
+    expect(cmdsRes.statusCode).toBe(200);
+    expect(cmdsRes.json().commands[0].type).toBe('message_context');
+
+    sdkAgent = new Agent({
+      scopes: [
+        Scopes.Spaces,
+        Scopes.Messages,
+        Scopes.MessageContent,
+        Scopes.Actions,
+        Scopes.VoiceConnect,
+      ],
+      baseUrl,
+    });
+
+    const ctxHandled = new Promise<string | null>((resolve) => {
+      sdkAgent!.onAction('quote_message', async (action) => {
+        expect(action.isContextMenu()).toBe(true);
+        await action.reply({ content: `Quoted ${action.targetMessageId}`, ephemeral: true });
+        resolve(action.targetMessageId);
+      });
+    });
+
+    await sdkAgent.login(token);
+
+    sdkAgent.setPresence({ status: 'idle', activity: 'Watching the feed' });
+    await new Promise((r) => setTimeout(r, 60));
+
+    const presRes = await app!.inject({
+      method: 'GET',
+      url: `/bots/presence?botIds=${bot.id}`,
+    });
+    expect(presRes.statusCode).toBe(200);
+    expect(presRes.json().presences[bot.id].status).toBe('idle');
+    expect(presRes.json().presences[bot.id].activity).toBe('Watching the feed');
+
+    const ctxRes = await app!.inject({
+      method: 'POST',
+      url: '/bot-gateway/interactions',
+      headers: { Authorization: `Bearer ${aliceJwt}` },
+      payload: {
+        type: 'context_message',
+        botId: bot.id,
+        conversationId: 'conv_plain_1',
+        targetMessageId: 'msg_target_77',
+        triggerName: 'quote_message',
+      },
+    });
+    expect(ctxRes.statusCode).toBe(201);
+    expect(await ctxHandled).toBe('msg_target_77');
+
+    const msg = await sdkAgent.channels.send('conv_plain_1', 'Thread starter');
+    await msg.react('+1');
+    const thread = await msg.startThread({ name: 'New Thread', autoArchive: 1440 });
+    expect(thread.title).toBe('New Thread');
+
+    const voiceStream = await sdkAgent.voice.join('voice_ch_9');
+    expect(voiceStream.sampleRate).toBe(48000);
+    expect(voiceStream.channels).toBe(2);
+    expect(typeof voiceStream.token).toBe('string');
+    expect(voiceStream.token.split('.')).toHaveLength(3);
+    await voiceStream.leave();
   });
 });

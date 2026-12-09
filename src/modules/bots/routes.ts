@@ -30,6 +30,7 @@ const commandOptionSchema = z.object({
 const upsertCommandSchema = z.object({
   name: z.string().trim().min(1).max(32),
   description: z.string().trim().min(1).max(100),
+  type: z.enum(['slash', 'message_context', 'user_context']).optional().default('slash'),
   options: z.array(commandOptionSchema).max(5).optional().default([]),
   defaultMemberPermissions: z.union([z.string(), z.number().int().nonnegative()]).optional().default('0'),
 });
@@ -114,10 +115,31 @@ export function createBotsRoutes(
           actorUserId: bot.ownerId,
           name: body.name,
           description: body.description,
+          type: body.type,
           options: body.options,
           defaultMemberPermissions: String(body.defaultMemberPermissions),
         });
         return { command };
+      }
+    );
+
+    app.get(
+      '/bots/presence',
+      {
+        schema: {
+          description: 'Get live custom presence and status for one or more bots',
+          tags: ['Bots'],
+        },
+      },
+      async (request) => {
+        const query = (request.query as { botIds?: string }) || {};
+        const ids = (query.botIds ?? '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .slice(0, 100);
+        const presences = gatewayHub ? gatewayHub.getPresences(ids) : {};
+        return { presences };
       }
     );
 
@@ -132,7 +154,8 @@ export function createBotsRoutes(
       async (request) => {
         const { id } = request.params as { id: string };
         const bot = await service.getBotById(id);
-        return { bot };
+        const presence = gatewayHub ? gatewayHub.getBotPresence(id) : null;
+        return { bot, presence };
       }
     );
 
@@ -246,6 +269,7 @@ export function createBotsRoutes(
             actorUserId: request.user!.userId,
             name: body.name,
             description: body.description,
+            type: body.type,
             options: body.options,
             defaultMemberPermissions: String(body.defaultMemberPermissions),
           });

@@ -6,6 +6,7 @@ import {
   getBotsCollection,
   getDb,
   type BotCommandOption,
+  type BotCommandType,
   type BotDocument,
   type BotInstallDocument,
   type BotInstallTargetType,
@@ -198,6 +199,7 @@ export class BotsService {
     actorUserId: string;
     name: string;
     description: string;
+    type?: BotCommandType;
     options?: BotCommandOption[];
     defaultMemberPermissions?: string;
   }) {
@@ -216,12 +218,14 @@ export class BotsService {
 
     const perms = serializePermissions(parsePermissions(params.defaultMemberPermissions ?? '0'));
     const normalizedName = params.name.trim().toLowerCase();
+    const cmdType: BotCommandType = params.type ?? 'slash';
     const updated = await getBotCommandsCollection(this.db()).findOneAndUpdate(
       { botId: params.botId, name: normalizedName },
       {
         $set: {
           description: params.description.trim(),
-          options: params.options ?? [],
+          type: cmdType,
+          options: cmdType === 'slash' ? (params.options ?? []) : [],
           defaultMemberPermissions: perms,
         },
         $setOnInsert: {

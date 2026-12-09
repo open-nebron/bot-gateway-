@@ -57,6 +57,10 @@ export class BotGatewayHub {
   private sweepTimer: NodeJS.Timeout | null = null;
   private readonly connectionsByBot = new Map<string, Set<GatewayConnection>>();
   private readonly closedUptimeMsByBot = new Map<string, number>();
+  private readonly presenceByBot = new Map<
+    string,
+    { status: 'online' | 'idle' | 'dnd'; activity: string | null; updatedAt: string }
+  >();
   private serverAttached: Server | null = null;
   private readonly upgradeHandler: (
     request: IncomingMessage,
@@ -230,6 +234,7 @@ export class BotGatewayHub {
         );
         if (set.size === 0) {
           this.connectionsByBot.delete(bot.botId);
+          this.presenceByBot.delete(bot.botId);
         }
       }
     };
@@ -307,7 +312,62 @@ export class BotGatewayHub {
       this.sendFrame(conn.ws, { op: GatewayOpcode.HEARTBEAT_ACK });
     } else if (parsed.op === GatewayOpcode.HEARTBEAT_ACK) {
       conn.lastHeartbeatAt = Date.now();
+    } else if (parsed.op === GatewayOpcode.PRESENCE_UPDATE) {
+      const payload = (parsed.d ?? {}) as { status?: unknown; activity?: unknown };
+      const rawStatus = typeof payload.status === 'string' ? payload.status.toLowerCase() : 'online';
+      const status: 'online' | 'idle' | 'dnd' =
+        rawStatus === 'idle' || rawStatus === 'dnd' ? rawStatus : 'online';
+      const activity =
+        typeof payload.activity === 'string' && payload.activity.trim()
+          ? payload.activity.trim().slice(0, 128)
+          : null;
+      this.presenceByBot.set(conn.bot.botId, {
+        status,
+        activity,
+        updatedAt: new Date().toISOString(),
+      });
     }
+  }
+
+  public getBotPresence(botId: string): {
+    status: 'online' | 'idle' | 'dnd' | 'offline';
+    activity: string | null;
+    updatedAt: string | null;
+  } {
+    const active = this.getBotMetrics(botId).isOnline;
+    const saved = this.presenceByBot.get(botId);
+    if (!active) {
+      return { status: 'offline', activity: null, updatedAt: saved?.updatedAt ?? null };
+    }
+    if (saved) {
+      return saved;
+    }
+    return { status: 'online', activity: null, updatedAt: null };
+  }
+
+  public getPresences(
+    botIds: string[]
+  ): Record<
+    string,
+    {
+      status: 'online' | 'idle' | 'dnd' | 'offline';
+      activity: string | null;
+      updatedAt: string | null;
+    }
+  > {
+    const out: Record<
+      string,
+      {
+        status: 'online' | 'idle' | 'dnd' | 'offline';
+        activity: string | null;
+        updatedAt: string | null;
+      }
+    > = {};
+    const targetIds = botIds.length > 0 ? botIds : Array.from(this.presenceByBot.keys());
+    for (const id of targetIds) {
+      out[id] = this.getBotPresence(id);
+    }
+    return out;
   }
 
   public sweepDeadConnections(nowMs: number = Date.now()): number {
