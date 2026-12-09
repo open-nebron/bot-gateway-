@@ -30,6 +30,7 @@ interface RecordedChannelMessage {
   conversationId: string;
   senderId: string;
   content: string;
+  replyToId?: string | null;
   cards?: Array<Record<string, unknown>>;
   panels?: Array<Record<string, unknown>>;
   ephemeral?: boolean;
@@ -49,6 +50,9 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
   let eventDispatcher: BotEventDispatcher;
   let channelMessages: RecordedChannelMessage[] = [];
   let userEphemeralInbox: RecordedChannelMessage[] = [];
+  let dmInbox: RecordedChannelMessage[] = [];
+  let timeoutsByUser = new Map<string, string | null>();
+  let reactionsDb: Array<{ conversationId: string; messageId: string; emoji: string; userId: string }> = [];
   let e2eLockedChannels = new Set<string>();
 
   beforeEach(async () => {
@@ -56,6 +60,9 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
     botsService = new BotsService(db);
     channelMessages = [];
     userEphemeralInbox = [];
+    dmInbox = [];
+    timeoutsByUser = new Map();
+    reactionsDb = [];
     e2eLockedChannels = new Set(['conv_e2e_locked']);
 
     const pair = await generateKeyPair('RS256');
@@ -82,6 +89,7 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
           conversationId,
           senderId: payload.senderId,
           content: payload.content ?? '',
+          replyToId: payload.replyToId ?? null,
           cards: payload.cards,
           panels: payload.panels,
           ephemeral: Boolean(payload.ephemeral),
@@ -108,21 +116,35 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
       }),
       deleteMessage: async () => {},
       triggerTyping: async () => {},
-      addBotReaction: async () => {},
-      removeBotReaction: async () => {},
+      addBotReaction: async (conversationId, messageId, emoji, botId) => {
+        reactionsDb.push({ conversationId, messageId, emoji, userId: botId });
+      },
+      removeBotReaction: async (conversationId, messageId, emoji, botId) => {
+        reactionsDb = reactionsDb.filter(
+          (r) =>
+            !(
+              r.conversationId === conversationId &&
+              r.messageId === messageId &&
+              r.emoji === emoji &&
+              r.userId === botId
+            )
+        );
+      },
       sendBotDirectMessage: async (userId, payload) => {
         const dmConvId = `dm_${payload.senderId}_${userId}`;
         const msg: RecordedChannelMessage = {
-          id: `msg_${channelMessages.length + userEphemeralInbox.length + 1}`,
+          id: `msg_${channelMessages.length + userEphemeralInbox.length + dmInbox.length + 1}`,
           conversationId: dmConvId,
           senderId: payload.senderId,
           content: payload.content ?? '',
+          replyToId: payload.replyToId ?? null,
           cards: payload.cards,
           panels: payload.panels,
           ephemeral: false,
           targetUserId: userId,
           isBot: true,
         };
+        dmInbox.push(msg);
         channelMessages.push(msg);
         return {
           conversationId: dmConvId,
@@ -157,10 +179,13 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
       banMember: async () => {},
       unbanMember: async () => {},
       kickMember: async () => {},
-      timeoutMember: async (_spaceId, userId, _actorId, until) => ({
-        userId,
-        timeoutUntil: until,
-      }),
+      timeoutMember: async (_spaceId, userId, _actorId, until) => {
+        timeoutsByUser.set(userId, until);
+        return {
+          userId,
+          timeoutUntil: until,
+        };
+      },
       openBotModal: async () => {},
       installBotInSpace: async (p) => ({
         spaceId: p.spaceId,
@@ -891,5 +916,226 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
     expect(received.voiceStateUpdate[1].newS.muted).toBe(true);
     expect(received.channelCreate[0].name).toBe('announcements');
     expect(received.channelDelete[0].channelId).toBe('ch_new_1');
+  });
+
+  it('12. STAGE BOTS-ACT-5 Moderation Test: Bot times out author in spaces-service and enforces BAN_MEMBERS permission', async () => {
+    const { token } = await provisionInstalledBot(
+      PermissionBits.VIEW_CHANNEL | PermissionBits.SEND_MESSAGES | PermissionBits.MUTE_MEMBERS
+    );
+    sdkAgent = new Agent({
+      scopes: [Scopes.Spaces, Scopes.Messages, Scopes.MessageContent],
+      baseUrl,
+    });
+
+    const handled = new Promise<{ timeoutUntil: string | null; banRejectedStatus: number }>((resolve) => {
+      sdkAgent!.on('message', async (msg) => {
+        if (msg.authorId !== 'user_bob' || !msg.member) return;
+        const res = await msg.member.timeout(60 * 60 * 1000, 'Automated 1h timeout');
+        let banStatus = 0;
+        try {
+          await msg.member.ban('Should fail without BAN_MEMBERS');
+        } catch (err: any) {
+          banStatus = err?.status ?? err?.statusCode ?? 0;
+        }
+        resolve({
+          timeoutUntil: String((res.member as any)?.timeoutUntil ?? null),
+          banRejectedStatus: banStatus,
+        });
+      });
+    });
+
+    await sdkAgent.login(token);
+    await eventDispatcher.handlePlatformEvent('chat.message.created', {
+      messageId: 'msg_spam_bob',
+      conversationId: 'conv_plain_1',
+      spaceId: 'space_e2e_main',
+      senderId: 'user_bob',
+      bodyPreview: 'spam spam spam',
+      encrypted: false,
+    });
+
+    const outcome = await handled;
+    expect(outcome.banRejectedStatus).toBe(403);
+    expect(timeoutsByUser.get('user_bob')).toBeTruthy();
+    expect(new Date(timeoutsByUser.get('user_bob')!).getTime()).toBeGreaterThan(Date.now());
+  });
+
+  it('13. STAGE BOTS-ACT-5 DM Test: User messages bot in Space -> Bot replies inline in Space -> Bot sends private DM', async () => {
+    const { token } = await provisionInstalledBot(
+      PermissionBits.VIEW_CHANNEL | PermissionBits.SEND_MESSAGES
+    );
+    sdkAgent = new Agent({
+      scopes: [Scopes.Spaces, Scopes.Messages, Scopes.MessageContent, Scopes.DirectMessages],
+      baseUrl,
+    });
+
+    const done = new Promise<void>((resolve) => {
+      sdkAgent!.on('message', async (msg) => {
+        if (msg.content !== '!verify' || !msg.authorId) return;
+        await msg.reply('Check your DMs for your code.');
+        const user = await sdkAgent!.users.fetch(msg.authorId);
+        await user.send('Here is your private verification code: 1234');
+        resolve();
+      });
+    });
+
+    await sdkAgent.login(token);
+    await eventDispatcher.handlePlatformEvent('chat.message.created', {
+      messageId: 'msg_user_verify_1',
+      conversationId: 'conv_plain_1',
+      spaceId: 'space_e2e_main',
+      senderId: 'user_alice',
+      bodyPreview: '!verify',
+      encrypted: false,
+    });
+
+    await done;
+
+    const spaceReply = channelMessages.find(
+      (m) => m.conversationId === 'conv_plain_1' && m.content === 'Check your DMs for your code.'
+    );
+    expect(spaceReply).toBeTruthy();
+    expect(spaceReply!.replyToId).toBe('msg_user_verify_1');
+
+    const privateDm = dmInbox.find(
+      (m) =>
+        m.targetUserId === 'user_alice' &&
+        m.content === 'Here is your private verification code: 1234'
+    );
+    expect(privateDm).toBeTruthy();
+  });
+
+  it('14. STAGE BOTS-ACT-5 Reaction Test: Bot reacts & unreacts to message with DB/WS sync', async () => {
+    const { bot, token } = await provisionInstalledBot(
+      PermissionBits.VIEW_CHANNEL | PermissionBits.SEND_MESSAGES | PermissionBits.ADD_REACTIONS
+    );
+    await botsService.updateBot({
+      botId: bot.id,
+      actorUserId: 'user_alice',
+      flags:
+        GatewayIntentBits.GUILDS |
+        GatewayIntentBits.GUILD_MESSAGES |
+        GatewayIntentBits.MESSAGE_CONTENT |
+        GatewayIntentBits.GUILD_MESSAGE_REACTIONS,
+    });
+
+    // Observer bot in the same Space verifies WS sync of Bot A's reaction DB writes
+    const observer = await botsService.createBot({
+      ownerId: 'user_alice',
+      name: 'ObserverBot',
+      flags: GatewayIntentBits.GUILDS | GatewayIntentBits.GUILD_MESSAGE_REACTIONS,
+    });
+    await botsService.installBot({
+      botId: observer.bot.id,
+      targetId: 'space_e2e_main',
+      targetType: 'space',
+      permissions: serializePermissions(PermissionBits.VIEW_CHANNEL),
+      installedBy: 'user_alice',
+    });
+
+    sdkAgent = new Agent({
+      scopes: [Scopes.Spaces, Scopes.Messages, Scopes.MessageContent, Scopes.Reactions],
+      baseUrl,
+    });
+    const observerAgent = new Agent({
+      scopes: [Scopes.Spaces, Scopes.Reactions],
+      baseUrl,
+    });
+
+    const wsReactions: Array<{ type: string; emoji: string; userId: string }> = [];
+    observerAgent.on('reactionAdd', (r, u) =>
+      wsReactions.push({ type: 'add', emoji: r.emoji, userId: u.userId })
+    );
+    observerAgent.on('reactionRemove', (r, u) =>
+      wsReactions.push({ type: 'remove', emoji: r.emoji, userId: u.userId })
+    );
+
+    const reacted = new Promise<void>((resolve) => {
+      sdkAgent!.on('message', async (msg) => {
+        if (msg.id !== 'msg_react_target') return;
+        await msg.react('+1');
+        resolve();
+      });
+    });
+
+    try {
+      await Promise.all([sdkAgent.login(token), observerAgent.login(observer.token)]);
+      await eventDispatcher.handlePlatformEvent('chat.message.created', {
+        messageId: 'msg_react_target',
+        conversationId: 'conv_plain_1',
+        spaceId: 'space_e2e_main',
+        senderId: 'user_alice',
+        bodyPreview: 'Upvote me',
+        encrypted: false,
+      });
+      await reacted;
+
+      expect(
+        reactionsDb.some(
+          (r) => r.messageId === 'msg_react_target' && r.emoji === '+1' && r.userId === bot.id
+        )
+      ).toBe(true);
+
+      await eventDispatcher.handlePlatformEvent('chat.message.reaction.added', {
+        conversationId: 'conv_plain_1',
+        spaceId: 'space_e2e_main',
+        messageId: 'msg_react_target',
+        emoji: '+1',
+        userId: bot.id,
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      expect(wsReactions).toContainEqual({ type: 'add', emoji: '+1', userId: bot.id });
+
+      const { Message } = await import('../../../nebron-bot-sdk/dist/index.js');
+      const msgRef = new Message(sdkAgent, { id: 'msg_react_target', channelId: 'conv_plain_1' });
+      await msgRef.unreact('+1');
+      expect(
+        reactionsDb.some(
+          (r) => r.messageId === 'msg_react_target' && r.emoji === '+1' && r.userId === bot.id
+        )
+      ).toBe(false);
+
+      await eventDispatcher.handlePlatformEvent('chat.message.reaction.removed', {
+        conversationId: 'conv_plain_1',
+        spaceId: 'space_e2e_main',
+        messageId: 'msg_react_target',
+        emoji: '+1',
+        userId: bot.id,
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      expect(wsReactions).toContainEqual({ type: 'remove', emoji: '+1', userId: bot.id });
+    } finally {
+      observerAgent.destroy();
+    }
+  });
+
+  it('15. STAGE BOTS-ACT-5 Voice Test: Bot joins VC via Op 4/5, speaks TTS with SPEAK perm, and leaves VC', async () => {
+    const { bot, token } = await provisionInstalledBot(
+      PermissionBits.VIEW_CHANNEL | PermissionBits.CONNECT | PermissionBits.SPEAK
+    );
+    await botsService.updateBot({
+      botId: bot.id,
+      actorUserId: 'user_alice',
+      flags: GatewayIntentBits.GUILDS | GatewayIntentBits.VOICE_CONNECT,
+    });
+
+    sdkAgent = new Agent({
+      scopes: [Scopes.Spaces, Scopes.VoiceConnect],
+      baseUrl,
+    });
+    await sdkAgent.login(token);
+
+    const connection = await sdkAgent.voice.join('vc_stage5_lobby');
+    expect(connection.roomName).toBe('space-voice-vc_stage5_lobby');
+    expect(connection.canSpeak).toBe(true);
+    expect(connection.token.split('.')).toHaveLength(3);
+
+    const tts = await connection.speak('Hello, I am a Nebron bot.');
+    expect(tts.framesSent).toBeGreaterThan(0);
+    expect(tts.bytesSent).toBeGreaterThan(0);
+    expect(connection.bytesSent).toBe(tts.bytesSent);
+
+    await connection.leave();
+    expect(connection.connected).toBe(false);
   });
 });
