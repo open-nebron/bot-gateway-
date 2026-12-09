@@ -5,11 +5,11 @@ import type { FastifyInstance } from 'fastify';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { PermissionBits, serializePermissions } from '@nebron/permissions';
 import {
-  ActionRowBuilder,
-  ButtonBuilder,
-  Client,
-  EmbedBuilder,
-  Intents,
+  Agent,
+  CardBuilder,
+  ClickableBuilder,
+  PanelBuilder,
+  Scopes,
 } from '../../../nebron-bot-sdk/dist/index.js';
 import { buildApp } from '../../src/app.js';
 import { BotsService } from '../../src/modules/bots/service.js';
@@ -30,8 +30,8 @@ interface RecordedChannelMessage {
   conversationId: string;
   senderId: string;
   content: string;
-  embeds?: Array<Record<string, unknown>>;
-  components?: Array<Record<string, unknown>>;
+  cards?: Array<Record<string, unknown>>;
+  panels?: Array<Record<string, unknown>>;
   ephemeral?: boolean;
   targetUserId?: string;
   isBot?: boolean;
@@ -39,7 +39,7 @@ interface RecordedChannelMessage {
 
 describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
   let app: FastifyInstance | null = null;
-  let sdkClient: Client | null = null;
+  let sdkAgent: Agent | null = null;
   let webhookServer: http.Server | null = null;
   let baseUrl = '';
   let privateKey: CryptoKey;
@@ -82,8 +82,8 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
           conversationId,
           senderId: payload.senderId,
           content: payload.content ?? '',
-          embeds: payload.embeds,
-          components: payload.components,
+          cards: payload.cards,
+          panels: payload.panels,
           ephemeral: Boolean(payload.ephemeral),
           targetUserId: payload.targetUserId,
           isBot: true,
@@ -140,9 +140,9 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
   });
 
   afterEach(async () => {
-    if (sdkClient) {
-      await sdkClient.destroy();
-      sdkClient = null;
+    if (sdkAgent) {
+      sdkAgent.destroy();
+      sdkAgent = null;
     }
     if (webhookServer) {
       await new Promise<void>((resolve) => webhookServer!.close(() => resolve()));
@@ -206,18 +206,18 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
     expect(regCmd.statusCode).toBe(200);
 
     // 1. SDK Connect & verify READY payload
-    sdkClient = new Client({
-      intents: [Intents.Guilds, Intents.GuildMessages, Intents.MessageContent, Intents.Interactions],
+    sdkAgent = new Agent({
+      scopes: [Scopes.Spaces, Scopes.Messages, Scopes.MessageContent, Scopes.Actions],
       baseUrl,
     });
 
     let readyPayload: any = null;
-    sdkClient.on('ready', (payload) => {
+    sdkAgent.onReady((payload) => {
       readyPayload = payload;
     });
 
     const buttonCollectedPromise = new Promise<string>((resolve) => {
-      sdkClient!.on('messageCreate', async (msg) => {
+      sdkAgent!.onMessage(async (msg) => {
         if (msg.encrypted) return;
         if (msg.content === '!ping') {
           await msg.reply('Pong!');
@@ -225,18 +225,18 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
         if (msg.content === '!confirm') {
           const prompt = await msg.reply({
             content: 'Click Confirm below',
-            embeds: [new EmbedBuilder().setTitle('Confirm Action').setColor('#10b981')],
-            components: [
-              new ActionRowBuilder().addComponents(
-                new ButtonBuilder()
-                  .setCustomId('confirm_yes')
+            cards: [new CardBuilder().setTitle('Confirm Action').setColor('#10b981')],
+            panels: [
+              new PanelBuilder().addClickable(
+                new ClickableBuilder()
+                  .setId('confirm_yes')
                   .setLabel('Confirm')
                   .setStyle('Primary')
               ),
             ],
           });
 
-          const click = await prompt.awaitMessageComponent({
+          const click = await prompt.awaitAction({
             filter: (i) => i.customId === 'confirm_yes' && i.userId === 'user_alice',
             time: 5000,
           });
@@ -247,16 +247,16 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
     });
 
     const slashHandledPromise = new Promise<string>((resolve) => {
-      sdkClient!.on('interactionCreate', async (interaction) => {
-        if (interaction.isCommand() && interaction.commandName === 'hello') {
-          const target = interaction.getOption<string>('target') || 'Developer';
-          await interaction.reply({ content: `Hello, ${target}!`, ephemeral: true });
+      sdkAgent!.onAction(async (action) => {
+        if (action.isTrigger() && action.triggerName === 'hello') {
+          const target = action.getOption<string>('target') || 'Developer';
+          await action.reply({ content: `Hello, ${target}!`, ephemeral: true });
           resolve(`Hello, ${target}!`);
         }
       });
     });
 
-    await sdkClient.login(token);
+    await sdkAgent.login(token);
     expect(readyPayload).toBeTruthy();
     expect(readyPayload.bot.id).toBe(bot.id);
     expect(readyPayload.bot.isBot).toBe(true);
@@ -310,17 +310,21 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
 
     const promptMsg = channelMessages.find((m) => m.content === 'Click Confirm below');
     expect(promptMsg).toBeTruthy();
+    expect(promptMsg!.cards?.[0]?.title).toBe('Confirm Action');
+    expect((promptMsg!.panels?.[0] as any)?.type).toBe('panel');
+    expect((promptMsg!.panels?.[0] as any)?.components?.[0]?.type).toBe('clickable');
+    expect((promptMsg!.panels?.[0] as any)?.components?.[0]?.id).toBe('confirm_yes');
 
     const btnClickRes = await app!.inject({
       method: 'POST',
       url: '/bot-gateway/interactions',
       headers: { Authorization: `Bearer ${aliceJwt}` },
       payload: {
-        type: 'button',
+        type: 'clickable',
         botId: bot.id,
         conversationId: 'conv_plain_1',
         messageId: promptMsg!.id,
-        customId: 'confirm_yes',
+        id: 'confirm_yes',
       },
     });
     expect(btnClickRes.statusCode).toBe(201);
@@ -371,14 +375,14 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
   it('7. E2E Encryption Rule: Bot receives [Encrypted] metadata only and cannot send into encrypted channel', async () => {
     const { token } = await provisionInstalledBot(PermissionBits.ADMINISTRATOR);
 
-    sdkClient = new Client({
-      intents: [Intents.Guilds, Intents.GuildMessages, Intents.MessageContent],
+    sdkAgent = new Agent({
+      scopes: [Scopes.Spaces, Scopes.Messages, Scopes.MessageContent],
       baseUrl,
     });
 
     const receivedEncrypted = new Promise<{ content: string | null; encrypted: boolean; metadataOnly: boolean }>(
       (resolve) => {
-        sdkClient!.on('messageCreate', (msg) => {
+        sdkAgent!.onMessage((msg) => {
           resolve({
             content: msg.content,
             encrypted: msg.encrypted,
@@ -388,7 +392,7 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
       }
     );
 
-    await sdkClient.login(token);
+    await sdkAgent.login(token);
 
     await eventDispatcher.handlePlatformEvent('chat.message.created', {
       messageId: 'msg_e2e_99',
@@ -442,15 +446,15 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
 
     const { token } = await provisionInstalledBot(PermissionBits.SEND_MESSAGES);
 
-    // Connect SDK client, register webhook, then close WS
-    sdkClient = new Client({
-      intents: [Intents.Guilds, Intents.GuildMessages, Intents.MessageContent],
+    // Connect SDK Agent, register webhook, then close WS
+    sdkAgent = new Agent({
+      scopes: [Scopes.Spaces, Scopes.Messages, Scopes.MessageContent],
       baseUrl,
     });
-    await sdkClient.login(token);
-    await sdkClient.commands.setWebhook(webhookUrl, webhookSecret);
-    await sdkClient.destroy();
-    sdkClient = null;
+    await sdkAgent.login(token);
+    await sdkAgent.triggers.setWebhook(webhookUrl, webhookSecret);
+    sdkAgent.destroy();
+    sdkAgent = null;
     await new Promise((r) => setTimeout(r, 60));
 
     // User sends message while WS is closed -> Webhook receives MESSAGE_CREATE

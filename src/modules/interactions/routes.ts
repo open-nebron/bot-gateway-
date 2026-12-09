@@ -32,13 +32,13 @@ export interface StoredInteraction {
   userId: string;
   conversationId: string;
   spaceId: string | null;
-  type: 'button' | 'select' | 'command' | 'modal_submit';
+  type: 'clickable' | 'dropdown' | 'trigger' | 'form_submit' | 'button' | 'select' | 'command' | 'modal_submit';
   expiresAt: number;
 }
 
 const createInteractionBodySchema = z.object({
   type: z.union([
-    z.enum(['button', 'select', 'command', 'modal_submit']),
+    z.enum(['clickable', 'dropdown', 'trigger', 'form_submit', 'button', 'select', 'command', 'modal_submit']),
     z.literal(2),
     z.literal(3),
     z.literal(5),
@@ -47,42 +47,51 @@ const createInteractionBodySchema = z.object({
   conversationId: z.string().min(1),
   spaceId: z.string().nullable().optional(),
   messageId: z.string().optional(),
+  id: z.string().max(128).optional(),
   customId: z.string().max(128).optional(),
   values: z.array(z.string().max(200)).max(25).optional(),
+  triggerName: z.string().max(64).optional(),
   commandName: z.string().max(64).optional(),
   options: z.record(z.string(), z.unknown()).optional(),
   fields: z.record(z.string(), z.unknown()).optional(),
   parentInteractionId: z.string().optional(),
 });
 
-const interactionCallbackBodySchema = z.object({
-  type: z.union([z.enum(['message', 'modal']), z.literal(4), z.literal(9)]).default('message'),
+const interactionCallbackDataSchema = z.object({
   content: z.string().max(4000).optional(),
+  cards: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
+  panels: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
   embeds: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
   components: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
   ephemeral: z.boolean().optional(),
   title: z.string().max(100).optional(),
+  id: z.string().max(128).optional(),
   customId: z.string().max(128).optional(),
   fields: z.array(z.record(z.string(), z.unknown())).max(5).optional(),
-  data: z
-    .object({
-      content: z.string().max(4000).optional(),
-      embeds: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
-      components: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
-      ephemeral: z.boolean().optional(),
-      title: z.string().max(100).optional(),
-      customId: z.string().max(128).optional(),
-      fields: z.array(z.record(z.string(), z.unknown())).max(5).optional(),
-    })
-    .optional(),
+});
+
+const interactionCallbackBodySchema = interactionCallbackDataSchema.extend({
+  type: z.union([z.enum(['message', 'form', 'modal']), z.literal(4), z.literal(9)]).default('message'),
+  data: interactionCallbackDataSchema.optional(),
 });
 
 function normalizeInteractionType(
-  raw: 'button' | 'select' | 'command' | 'modal_submit' | 2 | 3 | 5
-): 'button' | 'select' | 'command' | 'modal_submit' {
-  if (raw === 2) return 'command';
-  if (raw === 3) return 'button';
-  if (raw === 5) return 'modal_submit';
+  raw:
+    | 'clickable'
+    | 'dropdown'
+    | 'trigger'
+    | 'form_submit'
+    | 'button'
+    | 'select'
+    | 'command'
+    | 'modal_submit'
+    | 2
+    | 3
+    | 5
+): 'clickable' | 'dropdown' | 'trigger' | 'form_submit' | 'button' | 'select' | 'command' | 'modal_submit' {
+  if (raw === 2) return 'trigger';
+  if (raw === 3) return 'clickable';
+  if (raw === 5) return 'form_submit';
   return raw;
 }
 
@@ -114,46 +123,51 @@ export function createInteractionsRoutes(deps: InteractionRouteDeps): FastifyPlu
     body: z.infer<typeof interactionCallbackBodySchema>;
   }): Promise<{ statusCode: number; payload: Record<string, unknown> }> {
     const { ctx, body } = params;
-    const isModal = body.type === 'modal' || body.type === 9;
+    const isForm = body.type === 'form' || body.type === 'modal' || body.type === 9;
     const inner = body.data ?? {};
 
-    if (isModal) {
+    if (isForm) {
       const title = inner.title ?? body.title ?? 'Bot Input';
-      const customId = inner.customId ?? body.customId ?? `modal_${ctx.interactionId}`;
+      const formId =
+        inner.id ?? inner.customId ?? body.id ?? body.customId ?? `form_${ctx.interactionId}`;
       const fields = inner.fields ?? body.fields ?? [];
       if (fields.length === 0) {
-        throw new BadRequestError('Modal must include at least one text field', 'empty_modal');
+        throw new BadRequestError('Form must include at least one input field', 'empty_modal');
       }
+      const formPayload = { id: formId, title, fields };
       await bridge.openBotModal({
         targetUserId: ctx.userId,
         interactionId: ctx.interactionId,
         botId: ctx.botId,
         botName: ctx.botName,
         conversationId: ctx.conversationId,
-        customId,
+        id: formId,
+        customId: formId,
         title,
         fields,
+        form: formPayload,
       });
       return {
         statusCode: 202,
         payload: {
           ok: true,
-          deliveredTo: 'modal',
+          deliveredTo: 'form',
+          form: formPayload,
           interactionId: ctx.interactionId,
         },
       };
     }
 
     const content = inner.content ?? body.content ?? '';
-    const embeds = inner.embeds ?? body.embeds;
-    const components = inner.components ?? body.components;
+    const cards = inner.cards ?? body.cards ?? inner.embeds ?? body.embeds;
+    const panels = inner.panels ?? body.panels ?? inner.components ?? body.components;
     const ephemeral = Boolean(inner.ephemeral ?? body.ephemeral);
 
     const message = await bridge.sendBotMessage(ctx.conversationId, {
       senderId: ctx.botId,
       content,
-      embeds,
-      components,
+      cards,
+      panels,
       botName: ctx.botName,
       botAvatarUrl: ctx.botAvatarUrl,
       interactionId: ctx.interactionId,
@@ -237,6 +251,9 @@ export function createInteractionsRoutes(deps: InteractionRouteDeps): FastifyPlu
       };
       pendingInteractions.set(interactionId, stored);
 
+      const targetId = body.id ?? body.customId ?? null;
+      const triggerName = body.triggerName ?? body.commandName ?? null;
+
       await deps.eventDispatcher.handlePlatformEvent('bot.interaction.created', {
         interactionId,
         token,
@@ -248,9 +265,11 @@ export function createInteractionsRoutes(deps: InteractionRouteDeps): FastifyPlu
         userId,
         type: normalizedType,
         data: {
-          customId: body.customId ?? null,
+          id: targetId,
+          customId: targetId,
           values: body.values ?? [],
-          commandName: body.commandName ?? null,
+          triggerName,
+          commandName: triggerName,
           options: body.options ?? {},
           fields: body.fields ?? {},
           parentInteractionId: body.parentInteractionId ?? null,

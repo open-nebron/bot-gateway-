@@ -11,12 +11,16 @@ import { assertChannelPermission, assertSpacePermission } from '../permissions/g
 
 const sendMessageBodySchema = z.object({
   content: z.string().max(4000).optional().default(''),
+  cards: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
+  panels: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
   embeds: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
   components: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
 });
 
 const editMessageBodySchema = z.object({
   content: z.string().max(4000).optional(),
+  cards: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
+  panels: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
   embeds: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
   components: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
 });
@@ -56,13 +60,15 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
       async (request, reply) => {
         const { id } = request.params as { id: string };
         const body = sendMessageBodySchema.parse(request.body ?? {});
+        const cards = body.cards ?? body.embeds;
+        const panels = body.panels ?? body.components;
         if (
           !body.content.trim() &&
-          !(body.embeds && body.embeds.length > 0) &&
-          !(body.components && body.components.length > 0)
+          !(cards && cards.length > 0) &&
+          !(panels && panels.length > 0)
         ) {
           throw new BadRequestError(
-            'Message must contain content, embeds, or components',
+            'Message must contain content, cards, or panels',
             'empty_message'
           );
         }
@@ -79,8 +85,8 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
         const message = await bridge.sendBotMessage(id, {
           senderId: bot.botId,
           content: body.content,
-          embeds: body.embeds,
-          components: body.components,
+          cards,
+          panels,
           botName: bot.name,
           botAvatarUrl: bot.avatarUrl,
         });
@@ -115,8 +121,8 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
         const updated = await bridge.editBotMessage(id, msgId, {
           senderId: bot.botId,
           content: body.content,
-          embeds: body.embeds,
-          components: body.components,
+          cards: body.cards ?? body.embeds,
+          panels: body.panels ?? body.components,
         });
 
         return { data: updated };

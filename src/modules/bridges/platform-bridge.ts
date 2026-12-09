@@ -14,6 +14,8 @@ export interface ConversationMeta {
 export interface BotMessagePayload {
   senderId: string;
   content?: string;
+  cards?: Array<Record<string, unknown>>;
+  panels?: Array<Record<string, unknown>>;
   embeds?: Array<Record<string, unknown>>;
   components?: Array<Record<string, unknown>>;
   botName?: string;
@@ -29,9 +31,11 @@ export interface BotModalPayload {
   botId: string;
   botName?: string;
   conversationId: string;
+  id?: string;
   customId: string;
   title: string;
   fields: Array<Record<string, unknown>>;
+  form?: Record<string, unknown>;
 }
 
 export interface PlatformBridge {
