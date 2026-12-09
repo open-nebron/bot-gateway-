@@ -673,4 +673,181 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
       )
     ).toBe(true);
   });
+
+  it('11. STAGE BOTS-ACT-1: Complete Lifecycle Event Coverage across Member, Moderation, Message, Reaction, Voice, and Channel events', async () => {
+    const { bot, token } = await provisionInstalledBot(PermissionBits.ADMINISTRATOR);
+    await botsService.updateBot({
+      botId: bot.id,
+      actorUserId: 'user_alice',
+      flags:
+        GatewayIntentBits.GUILDS |
+        GatewayIntentBits.GUILD_MEMBERS |
+        GatewayIntentBits.GUILD_MESSAGES |
+        GatewayIntentBits.MESSAGE_CONTENT |
+        GatewayIntentBits.GUILD_MESSAGE_REACTIONS |
+        GatewayIntentBits.GUILD_VOICE_STATES,
+    });
+
+    sdkAgent = new Agent({
+      scopes: [
+        Scopes.Spaces,
+        Scopes.Members,
+        Scopes.Messages,
+        Scopes.MessageContent,
+        Scopes.Reactions,
+        Scopes.VoiceStates,
+      ],
+      baseUrl,
+    });
+
+    const received: Record<string, any[]> = {
+      memberJoin: [],
+      memberLeave: [],
+      memberUpdate: [],
+      memberBan: [],
+      memberTimeout: [],
+      messageUpdate: [],
+      messageDelete: [],
+      reactionAdd: [],
+      reactionRemove: [],
+      voiceStateUpdate: [],
+      channelCreate: [],
+      channelDelete: [],
+    };
+
+    sdkAgent.on('memberJoin', (p) => received.memberJoin.push(p));
+    sdkAgent.on('memberLeave', (p) => received.memberLeave.push(p));
+    sdkAgent.on('memberUpdate', (p) => received.memberUpdate.push(p));
+    sdkAgent.on('memberBan', (p) => received.memberBan.push(p));
+    sdkAgent.on('memberTimeout', (p) => received.memberTimeout.push(p));
+    sdkAgent.on('messageUpdate', (m) => received.messageUpdate.push(m));
+    sdkAgent.on('messageDelete', (p) => received.messageDelete.push(p));
+    sdkAgent.on('reactionAdd', (r, u) => received.reactionAdd.push({ r, u }));
+    sdkAgent.on('reactionRemove', (r, u) => received.reactionRemove.push({ r, u }));
+    sdkAgent.on('voiceStateUpdate', (oldS, newS) => received.voiceStateUpdate.push({ oldS, newS }));
+    sdkAgent.on('channelCreate', (c) => received.channelCreate.push(c));
+    sdkAgent.on('channelDelete', (c) => received.channelDelete.push(c));
+
+    await sdkAgent.login(token);
+
+    await eventDispatcher.handlePlatformEvent('spaces.member.added', {
+      spaceId: 'space_e2e_main',
+      userId: 'user_bob',
+      addedBy: 'user_alice',
+    });
+    await eventDispatcher.handlePlatformEvent('spaces.member.updated', {
+      spaceId: 'space_e2e_main',
+      userId: 'user_bob',
+      nickname: 'BobNick',
+      roles: ['role_mod'],
+      by: 'user_alice',
+    });
+    await eventDispatcher.handlePlatformEvent('spaces.member.timed_out', {
+      spaceId: 'space_e2e_main',
+      userId: 'user_bob',
+      timeoutUntil: '2026-12-10T12:00:00.000Z',
+      by: 'user_alice',
+    });
+    await eventDispatcher.handlePlatformEvent('spaces.member.banned', {
+      spaceId: 'space_e2e_main',
+      userId: 'user_bob',
+      bannedBy: 'user_alice',
+      reason: 'Rule violation',
+    });
+    await eventDispatcher.handlePlatformEvent('spaces.member.removed', {
+      spaceId: 'space_e2e_main',
+      userId: 'user_bob',
+      removedBy: 'user_alice',
+    });
+
+    await eventDispatcher.handlePlatformEvent('chat.message.edited', {
+      messageId: 'm_edit_1',
+      conversationId: 'conv_plain_1',
+      spaceId: 'space_e2e_main',
+      senderId: 'user_alice',
+      body: 'Updated hello',
+      encrypted: false,
+    });
+    await eventDispatcher.handlePlatformEvent('chat.message.deleted', {
+      messageId: 'm_edit_1',
+      conversationId: 'conv_plain_1',
+      spaceId: 'space_e2e_main',
+      deletedBy: 'user_alice',
+    });
+
+    await eventDispatcher.handlePlatformEvent('chat.message.reaction.added', {
+      conversationId: 'conv_plain_1',
+      spaceId: 'space_e2e_main',
+      messageId: 'm_react_1',
+      emoji: '+1',
+      userId: 'user_alice',
+    });
+    await eventDispatcher.handlePlatformEvent('chat.message.reaction.added', {
+      conversationId: 'conv_e2e_locked',
+      spaceId: 'space_e2e_main',
+      messageId: 'm_react_e2e',
+      emoji: 'secret_emoji',
+      userId: 'user_alice',
+      encrypted: true,
+    });
+    await eventDispatcher.handlePlatformEvent('chat.message.reaction.removed', {
+      conversationId: 'conv_plain_1',
+      spaceId: 'space_e2e_main',
+      messageId: 'm_react_1',
+      emoji: '+1',
+      userId: 'user_alice',
+    });
+
+    await eventDispatcher.handlePlatformEvent('voice.spaces.participant_state_changed', {
+      spaceId: 'space_e2e_main',
+      channelId: 'vc_lobby',
+      userId: 'user_alice',
+      action: 'joined',
+      muted: false,
+      deafened: false,
+    });
+    await eventDispatcher.handlePlatformEvent('voice.spaces.participant_state_changed', {
+      spaceId: 'space_e2e_main',
+      channelId: 'vc_lobby',
+      userId: 'user_alice',
+      action: 'updated',
+      muted: true,
+      deafened: false,
+    });
+
+    await eventDispatcher.handlePlatformEvent('spaces.channel.created', {
+      spaceId: 'space_e2e_main',
+      channelId: 'ch_new_1',
+      kind: 'text',
+      name: 'announcements',
+    });
+    await eventDispatcher.handlePlatformEvent('spaces.channel.deleted', {
+      spaceId: 'space_e2e_main',
+      channelId: 'ch_new_1',
+      by: 'user_alice',
+    });
+
+    await new Promise((r) => setTimeout(r, 120));
+
+    expect(received.memberJoin).toHaveLength(1);
+    expect(received.memberUpdate[0].nickname).toBe('BobNick');
+    expect(received.memberTimeout[0].timeoutUntil).toBe('2026-12-10T12:00:00.000Z');
+    expect(received.memberBan[0].reason).toBe('Rule violation');
+    expect(received.memberLeave).toHaveLength(1);
+    expect(received.messageUpdate[0].content).toBe('Updated hello');
+    expect(received.messageDelete[0].messageId).toBe('m_edit_1');
+    expect(received.reactionAdd).toHaveLength(2);
+    expect(received.reactionAdd[0].r.emoji).toBe('+1');
+    expect(received.reactionAdd[0].u.userId).toBe('user_alice');
+    expect(received.reactionAdd[1].r.emoji).toBe('[Encrypted]');
+    expect(received.reactionAdd[1].r.encrypted).toBe(true);
+    expect(received.reactionRemove[0].r.emoji).toBe('+1');
+    expect(received.voiceStateUpdate).toHaveLength(2);
+    expect(received.voiceStateUpdate[0].oldS).toBeNull();
+    expect(received.voiceStateUpdate[0].newS.muted).toBe(false);
+    expect(received.voiceStateUpdate[1].oldS.muted).toBe(false);
+    expect(received.voiceStateUpdate[1].newS.muted).toBe(true);
+    expect(received.channelCreate[0].name).toBe('announcements');
+    expect(received.channelDelete[0].channelId).toBe('ch_new_1');
+  });
 });

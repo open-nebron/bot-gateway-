@@ -15,6 +15,7 @@ export const GatewayIntentBits = {
   GUILD_MESSAGE_REACTIONS: 1 << 5, // 32
   INTERACTIONS: 1 << 6, // 64
   VOICE_CONNECT: 1 << 7, // 128
+  GUILD_VOICE_STATES: 1 << 8, // 256
 } as const;
 
 export type GatewayEventName =
@@ -22,8 +23,16 @@ export type GatewayEventName =
   | 'MESSAGE_CREATE'
   | 'MESSAGE_UPDATE'
   | 'MESSAGE_DELETE'
+  | 'MESSAGE_REACTION_ADD'
+  | 'MESSAGE_REACTION_REMOVE'
   | 'GUILD_MEMBER_ADD'
   | 'GUILD_MEMBER_REMOVE'
+  | 'GUILD_MEMBER_UPDATE'
+  | 'GUILD_MEMBER_BAN'
+  | 'GUILD_MEMBER_TIMEOUT'
+  | 'VOICE_STATE_UPDATE'
+  | 'CHANNEL_CREATE'
+  | 'CHANNEL_DELETE'
   | 'INTERACTION_CREATE'
   | 'ACTION_TRIGGERED';
 

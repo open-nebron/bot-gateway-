@@ -86,6 +86,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     new BotEventDispatcher({
       db: options.db,
       hub: gatewayHub,
+      bridge: options.bridge,
     });
 
   app.decorate('gatewayHub', gatewayHub);

@@ -8,6 +8,7 @@ import {
   getDb,
   type BotDocument,
 } from '../../plugins/mongo.js';
+import { defaultPlatformBridge, type PlatformBridge } from '../bridges/platform-bridge.js';
 import type { BotGatewayHub } from './hub.js';
 import {
   buildBotMessageEventData,
@@ -25,10 +26,40 @@ export interface ParsedPlatformEvent {
 export class BotEventDispatcher {
   private readonly customDb?: Db;
   private readonly hub: BotGatewayHub;
+  private readonly bridge: PlatformBridge;
+  private readonly voiceStatesByMember = new Map<string, Record<string, unknown>>();
 
-  constructor(options: { db?: Db; hub: BotGatewayHub }) {
+  constructor(options: { db?: Db; hub: BotGatewayHub; bridge?: PlatformBridge }) {
     this.customDb = options.db;
     this.hub = options.hub;
+    this.bridge = options.bridge ?? defaultPlatformBridge;
+  }
+
+  private async dispatchToSpaceBots(params: {
+    spaceId: string;
+    anyOfIntents: number;
+    event: GatewayEventName;
+    data: Record<string, unknown>;
+    skipBotId?: string | null;
+  }): Promise<number> {
+    let count = 0;
+    const bots = await this.findTargetBotsForSpace(params.spaceId);
+    for (const bot of bots) {
+      const botId = bot._id!.toString();
+      if (params.skipBotId && botId === params.skipBotId) continue;
+      if (((bot.flags ?? 0) & params.anyOfIntents) === 0) continue;
+      const outcome = await this.hub.dispatchToBot({
+        botId,
+        event: params.event,
+        spaceId: params.spaceId,
+        data: params.data,
+        botDoc: bot,
+      });
+      if (outcome === 'ws' || outcome === 'webhook') {
+        count += 1;
+      }
+    }
+    return count;
   }
 
   private resolveDb(): Db {
@@ -179,21 +210,146 @@ export class BotEventDispatcher {
         const userId = typeof payload.userId === 'string' ? payload.userId : '';
         if (!spaceId || !userId) return 0;
 
-        const bots = await this.findTargetBotsForSpace(spaceId);
+        dispatched += await this.dispatchToSpaceBots({
+          spaceId,
+          anyOfIntents: GatewayIntentBits.GUILD_MEMBERS,
+          event: gatewayEvent,
+          data: {
+            guildId: spaceId,
+            spaceId,
+            userId,
+            actorId: payload.addedBy ?? payload.removedBy ?? null,
+            at: payload.at ?? new Date().toISOString(),
+          },
+        });
+        break;
+      }
+
+      case 'spaces.member.roles.changed':
+      case 'spaces.member.updated': {
+        const spaceId = typeof payload.spaceId === 'string' ? payload.spaceId : '';
+        const userId = typeof payload.userId === 'string' ? payload.userId : '';
+        if (!spaceId || !userId) return 0;
+
+        dispatched += await this.dispatchToSpaceBots({
+          spaceId,
+          anyOfIntents: GatewayIntentBits.GUILD_MEMBERS,
+          event: 'GUILD_MEMBER_UPDATE',
+          data: {
+            guildId: spaceId,
+            spaceId,
+            userId,
+            roles: Array.isArray(payload.roles) ? payload.roles : null,
+            nickname: payload.nickname !== undefined ? payload.nickname : null,
+            timeoutUntil: payload.timeoutUntil !== undefined ? payload.timeoutUntil : null,
+            actorId: payload.by ?? null,
+            at: payload.at ?? new Date().toISOString(),
+          },
+        });
+        break;
+      }
+
+      case 'spaces.member.banned': {
+        const spaceId = typeof payload.spaceId === 'string' ? payload.spaceId : '';
+        const userId = typeof payload.userId === 'string' ? payload.userId : '';
+        if (!spaceId || !userId) return 0;
+
+        dispatched += await this.dispatchToSpaceBots({
+          spaceId,
+          anyOfIntents: GatewayIntentBits.GUILD_MEMBERS,
+          event: 'GUILD_MEMBER_BAN',
+          data: {
+            guildId: spaceId,
+            spaceId,
+            userId,
+            bannedBy: payload.bannedBy ?? payload.actorId ?? null,
+            reason: payload.reason ?? null,
+            at: payload.at ?? new Date().toISOString(),
+          },
+        });
+        break;
+      }
+
+      case 'spaces.member.timed_out':
+      case 'spaces.member.timeout': {
+        const spaceId = typeof payload.spaceId === 'string' ? payload.spaceId : '';
+        const userId = typeof payload.userId === 'string' ? payload.userId : '';
+        if (!spaceId || !userId) return 0;
+
+        dispatched += await this.dispatchToSpaceBots({
+          spaceId,
+          anyOfIntents: GatewayIntentBits.GUILD_MEMBERS,
+          event: 'GUILD_MEMBER_TIMEOUT',
+          data: {
+            guildId: spaceId,
+            spaceId,
+            userId,
+            timeoutUntil: payload.timeoutUntil ?? null,
+            actorId: payload.by ?? payload.actorId ?? null,
+            at: payload.at ?? new Date().toISOString(),
+          },
+        });
+        break;
+      }
+
+      case 'chat.message.reaction.added':
+      case 'chat.message.reaction.removed': {
+        const gatewayEvent: GatewayEventName =
+          eventType === 'chat.message.reaction.added'
+            ? 'MESSAGE_REACTION_ADD'
+            : 'MESSAGE_REACTION_REMOVE';
+        const conversationId =
+          typeof payload.conversationId === 'string' ? payload.conversationId : '';
+        const messageId = typeof payload.messageId === 'string' ? payload.messageId : '';
+        const userId = typeof payload.userId === 'string' ? payload.userId : '';
+        if (!conversationId || !messageId || !userId) return 0;
+
+        let spaceId = typeof payload.spaceId === 'string' && payload.spaceId ? payload.spaceId : null;
+        let encrypted = Boolean(payload.encrypted);
+        let recipientIds: string[] = Array.isArray(payload.recipientIds) ? payload.recipientIds : [];
+
+        if (!spaceId) {
+          try {
+            const conv = await this.bridge.getConversationMeta(conversationId);
+            if (conv) {
+              spaceId = conv.spaceId ?? null;
+              encrypted = encrypted || Boolean(conv.encryptionLocked);
+              if (recipientIds.length === 0) {
+                recipientIds = conv.memberIds ?? [];
+              }
+            }
+          } catch {
+            // Non-blocking conversation lookup
+          }
+        }
+
+        const bots = spaceId
+          ? await this.findTargetBotsForSpace(spaceId)
+          : await this.findTargetBotsForUsers(recipientIds);
+        const rawEmoji = typeof payload.emoji === 'string' ? payload.emoji : '';
+        const safeEmoji = encrypted ? '[Encrypted]' : rawEmoji;
+
         for (const bot of bots) {
           const botId = bot._id!.toString();
-          if (!hasIntent(bot.flags ?? 0, GatewayIntentBits.GUILD_MEMBERS)) continue;
+          if (botId === userId) continue;
+          if (!hasIntent(bot.flags ?? 0, GatewayIntentBits.GUILD_MESSAGE_REACTIONS)) continue;
 
           const outcome = await this.hub.dispatchToBot({
             botId,
             event: gatewayEvent,
             spaceId,
             data: {
-              guildId: spaceId,
+              id: messageId,
+              messageId,
+              channelId: conversationId,
+              conversationId,
               spaceId,
+              guildId: spaceId,
               userId,
-              actorId: payload.addedBy ?? payload.removedBy ?? null,
-              at: payload.at ?? new Date().toISOString(),
+              emoji: safeEmoji,
+              encrypted,
+              metadataOnly: encrypted,
+              at: payload.createdAt ?? payload.at ?? new Date().toISOString(),
             },
             botDoc: bot,
           });
@@ -201,6 +357,99 @@ export class BotEventDispatcher {
             dispatched += 1;
           }
         }
+        break;
+      }
+
+      case 'spaces.channel.created': {
+        const spaceId = typeof payload.spaceId === 'string' ? payload.spaceId : '';
+        const channelId = typeof payload.channelId === 'string' ? payload.channelId : '';
+        if (!spaceId || !channelId) return 0;
+
+        dispatched += await this.dispatchToSpaceBots({
+          spaceId,
+          anyOfIntents: GatewayIntentBits.GUILDS,
+          event: 'CHANNEL_CREATE',
+          data: {
+            id: channelId,
+            channelId,
+            spaceId,
+            guildId: spaceId,
+            kind: payload.kind ?? 'text',
+            name: payload.name ?? null,
+            at: payload.at ?? new Date().toISOString(),
+          },
+        });
+        break;
+      }
+
+      case 'spaces.channel.deleted': {
+        const spaceId = typeof payload.spaceId === 'string' ? payload.spaceId : '';
+        const channelId = typeof payload.channelId === 'string' ? payload.channelId : '';
+        if (!spaceId || !channelId) return 0;
+
+        dispatched += await this.dispatchToSpaceBots({
+          spaceId,
+          anyOfIntents: GatewayIntentBits.GUILDS,
+          event: 'CHANNEL_DELETE',
+          data: {
+            id: channelId,
+            channelId,
+            spaceId,
+            guildId: spaceId,
+            deletedBy: payload.by ?? null,
+            at: payload.at ?? new Date().toISOString(),
+          },
+        });
+        break;
+      }
+
+      case 'voice.spaces.participant_state_changed': {
+        const spaceId = typeof payload.spaceId === 'string' ? payload.spaceId : '';
+        const userId = typeof payload.userId === 'string' ? payload.userId : '';
+        const channelId = typeof payload.channelId === 'string' ? payload.channelId : '';
+        if (!spaceId || !userId || !channelId) return 0;
+
+        const stateKey = `${spaceId}:${userId}`;
+        const oldState = this.voiceStatesByMember.get(stateKey) ?? null;
+        const action = typeof payload.action === 'string' ? payload.action : 'updated';
+        const isLeaving = action === 'left';
+        const at = typeof payload.at === 'string' ? payload.at : new Date().toISOString();
+
+        const newState: Record<string, unknown> = {
+          spaceId,
+          guildId: spaceId,
+          channelId: isLeaving ? null : channelId,
+          ...(isLeaving ? { leftChannelId: channelId } : {}),
+          userId,
+          action,
+          muted: isLeaving ? false : Boolean(payload.muted),
+          deafened: isLeaving ? false : Boolean(payload.deafened),
+          serverMuted: isLeaving ? false : Boolean(payload.serverMuted),
+          serverDeafened: isLeaving ? false : Boolean(payload.serverDeafened),
+          video: isLeaving ? false : Boolean(payload.video),
+          speaking: isLeaving ? false : Boolean(payload.speaking),
+          at,
+        };
+
+        if (isLeaving) {
+          this.voiceStatesByMember.delete(stateKey);
+        } else {
+          this.voiceStatesByMember.set(stateKey, newState);
+        }
+
+        dispatched += await this.dispatchToSpaceBots({
+          spaceId,
+          anyOfIntents:
+            GatewayIntentBits.GUILDS |
+            GatewayIntentBits.VOICE_CONNECT |
+            GatewayIntentBits.GUILD_VOICE_STATES,
+          event: 'VOICE_STATE_UPDATE',
+          data: {
+            ...newState,
+            oldState,
+            newState,
+          },
+        });
         break;
       }
 
