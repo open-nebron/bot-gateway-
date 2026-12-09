@@ -21,6 +21,7 @@ export interface BotMessagePayload {
   botName?: string;
   botAvatarUrl?: string | null;
   interactionId?: string;
+  replyToId?: string | null;
   ephemeral?: boolean;
   targetUserId?: string;
 }
@@ -54,6 +55,19 @@ export interface PlatformBridge {
     emoji: string,
     botId: string
   ): Promise<void>;
+  removeBotReaction(
+    conversationId: string,
+    messageId: string,
+    emoji: string,
+    botId: string
+  ): Promise<void>;
+  sendBotDirectMessage(
+    userId: string,
+    payload: BotMessagePayload
+  ): Promise<{ conversationId: string; message: Record<string, unknown> }>;
+  checkUserSharesSpace(userId: string, spaceIds: string[]): Promise<boolean>;
+  getUserDmPolicy(userId: string): Promise<'everyone' | 'known' | 'nobody'>;
+  getUserProfile(userId: string): Promise<Record<string, unknown> | null>;
   createBotThread(
     conversationId: string,
     messageId: string,
@@ -118,15 +132,18 @@ async function parseErrorAndThrow(res: Response, fallbackMsg: string): Promise<n
 export class HttpPlatformBridge implements PlatformBridge {
   private readonly chatUrl: string;
   private readonly spacesUrl: string;
+  private readonly coreUrl: string;
   private readonly internalToken: string;
 
   constructor(options: {
     chatUrl?: string;
     spacesUrl?: string;
+    coreUrl?: string;
     internalToken?: string;
   } = {}) {
     this.chatUrl = (options.chatUrl ?? env.CHAT_URL).replace(/\/+$/, '');
     this.spacesUrl = (options.spacesUrl ?? env.SPACES_URL).replace(/\/+$/, '');
+    this.coreUrl = (options.coreUrl ?? env.CORE_URL).replace(/\/+$/, '');
     this.internalToken = options.internalToken ?? env.INTERNAL_TOKEN;
   }
 
@@ -247,6 +264,98 @@ export class HttpPlatformBridge implements PlatformBridge {
     if (!res.ok && res.status !== 204) {
       await parseErrorAndThrow(res, 'Failed to add bot reaction');
     }
+  }
+
+  async removeBotReaction(
+    conversationId: string,
+    messageId: string,
+    emoji: string,
+    botId: string
+  ): Promise<void> {
+    const res = await fetch(
+      `${this.chatUrl}/internal/bot/channels/${encodeURIComponent(conversationId)}/messages/${encodeURIComponent(messageId)}/reactions/${encodeURIComponent(emoji)}`,
+      {
+        method: 'DELETE',
+        headers: this.headers(),
+        body: JSON.stringify({ senderId: botId }),
+        signal: AbortSignal.timeout(3000),
+      }
+    );
+    if (!res.ok && res.status !== 204) {
+      await parseErrorAndThrow(res, 'Failed to remove bot reaction');
+    }
+  }
+
+  async sendBotDirectMessage(
+    userId: string,
+    payload: BotMessagePayload
+  ): Promise<{ conversationId: string; message: Record<string, unknown> }> {
+    const res = await fetch(
+      `${this.chatUrl}/internal/bot/users/${encodeURIComponent(userId)}/messages`,
+      {
+        method: 'POST',
+        headers: this.headers(),
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    if (!res.ok) {
+      await parseErrorAndThrow(res, 'Failed to send bot DM');
+    }
+    const json = (await res.json()) as { data?: Record<string, unknown>; conversationId?: string };
+    return {
+      conversationId: json.conversationId ?? String(json.data?.conversationId ?? ''),
+      message: json.data ?? {},
+    };
+  }
+
+  async checkUserSharesSpace(userId: string, spaceIds: string[]): Promise<boolean> {
+    if (spaceIds.length === 0) return false;
+    const res = await fetch(`${this.spacesUrl}/internal/spaces/check-user-membership`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify({ userId, spaceIds }),
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!res.ok) {
+      await parseErrorAndThrow(res, 'Failed checking shared Space membership');
+    }
+    const json = (await res.json()) as { sharesSpace?: boolean };
+    return Boolean(json.sharesSpace);
+  }
+
+  async getUserProfile(userId: string): Promise<Record<string, unknown> | null> {
+    let res: Response;
+    try {
+      res = await fetch(`${this.coreUrl}/users/${encodeURIComponent(userId)}`, {
+        method: 'GET',
+        headers: { 'x-internal-token': this.internalToken },
+        signal: AbortSignal.timeout(3000),
+      });
+    } catch {
+      return null;
+    }
+    if (res.status === 404 || !res.ok) return null;
+    const json = (await res.json()) as Record<string, unknown>;
+    return {
+      id: String(json.userId ?? userId),
+      userId: String(json.userId ?? userId),
+      username: (json.username as string | undefined) ?? null,
+      name: (json.name as string | undefined) ?? null,
+      avatarUrl: (json.avatarUrl as string | undefined) ?? null,
+      verified: Boolean(json.verified),
+      isBot: false,
+      messageRequestPolicy: (json.messageRequestPolicy as string | undefined) ?? 'known',
+    };
+  }
+
+  async getUserDmPolicy(userId: string): Promise<'everyone' | 'known' | 'nobody'> {
+    const profile = await this.getUserProfile(userId);
+    const policy = profile?.messageRequestPolicy;
+    if (policy === 'everyone' || policy === 'known' || policy === 'nobody') {
+      return policy;
+    }
+    return 'known';
   }
 
   async createBotThread(

@@ -109,6 +109,36 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
       deleteMessage: async () => {},
       triggerTyping: async () => {},
       addBotReaction: async () => {},
+      removeBotReaction: async () => {},
+      sendBotDirectMessage: async (userId, payload) => {
+        const dmConvId = `dm_${payload.senderId}_${userId}`;
+        const msg: RecordedChannelMessage = {
+          id: `msg_${channelMessages.length + userEphemeralInbox.length + 1}`,
+          conversationId: dmConvId,
+          senderId: payload.senderId,
+          content: payload.content ?? '',
+          cards: payload.cards,
+          panels: payload.panels,
+          ephemeral: false,
+          targetUserId: userId,
+          isBot: true,
+        };
+        channelMessages.push(msg);
+        return {
+          conversationId: dmConvId,
+          message: { ...msg, channelId: dmConvId, body: msg.content },
+        };
+      },
+      checkUserSharesSpace: async (userId) => userId === 'user_alice' || userId === 'user_bob',
+      getUserDmPolicy: async (userId) => (userId === 'user_open_dm' ? 'everyone' : 'known'),
+      getUserProfile: async (userId) => ({
+        id: userId,
+        userId,
+        username: `user_${userId}`,
+        name: `User ${userId}`,
+        isBot: false,
+        messageRequestPolicy: userId === 'user_open_dm' ? 'everyone' : 'known',
+      }),
       createBotThread: async (conversationId, parentMessageId, payload) => ({
         threadConversationId: `thread_${parentMessageId}`,
         parentConversationId: conversationId,

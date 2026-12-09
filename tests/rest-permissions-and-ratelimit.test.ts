@@ -39,6 +39,31 @@ function createStubBridge(overrides: Partial<PlatformBridge> = {}): PlatformBrid
     deleteMessage: vi.fn(async () => {}),
     triggerTyping: vi.fn(async () => {}),
     addBotReaction: vi.fn(async () => {}),
+    removeBotReaction: vi.fn(async () => {}),
+    sendBotDirectMessage: vi.fn(async (userId, payload) => ({
+      conversationId: `dm_${userId}`,
+      message: {
+        id: 'msg_dm_1',
+        conversationId: `dm_${userId}`,
+        senderId: payload.senderId,
+        body: payload.content ?? '',
+        content: payload.content ?? '',
+        isBot: true,
+        kind: 'bot',
+      },
+    })),
+    checkUserSharesSpace: vi.fn(async () => false),
+    getUserDmPolicy: vi.fn(async () => 'known' as const),
+    getUserProfile: vi.fn(async (userId) => ({
+      id: userId,
+      userId,
+      username: `user_${userId}`,
+      name: `User ${userId}`,
+      avatarUrl: null,
+      verified: false,
+      isBot: false,
+      messageRequestPolicy: 'known',
+    })),
     createBotThread: vi.fn(async (_cid, _mid, p) => ({
       threadConversationId: 'thread_1',
       title: p.name,
@@ -415,5 +440,111 @@ describe('bot-gateway REST API, BigInt permissions, E2E rule, and rate limits', 
       headers: { Authorization: `Bot ${token}` },
     });
     expect(unbanRes.statusCode).toBe(204);
+  });
+
+  it('supports inline message_reference replies, reaction removal with ADD_REACTIONS, and gated bot DMs', async () => {
+    bridge = createStubBridge({
+      checkUserSharesSpace: vi.fn(async (userId) => userId === 'user_shared'),
+      getUserDmPolicy: vi.fn(async (userId) => (userId === 'user_open' ? 'everyone' : 'known')),
+    });
+
+    app = await buildApp({
+      db,
+      botsService,
+      bridge,
+      rateLimiter: new BotTokenBucketLimiter({ redis: null, capacity: 50 }),
+    });
+
+    const { bot, token } = await botsService.createBot({
+      ownerId: 'owner_dm',
+      name: 'DMHelper',
+    });
+    await botsService.installBot({
+      botId: bot.id,
+      targetId: 'space_1',
+      targetType: 'space',
+      permissions: serializePermissions(PermissionBits.SEND_MESSAGES),
+      installedBy: 'owner_dm',
+    });
+
+    // Inline reply forwards message_reference -> replyToId
+    const replyRes = await app.inject({
+      method: 'POST',
+      url: '/channels/conv_space_1/messages',
+      headers: { Authorization: `Bot ${token}` },
+      payload: {
+        content: 'Reply body',
+        message_reference: { message_id: 'parent_msg_1' },
+      },
+    });
+    expect(replyRes.statusCode).toBe(201);
+    expect(bridge.sendBotMessage).toHaveBeenCalledWith(
+      'conv_space_1',
+      expect.objectContaining({
+        replyToId: 'parent_msg_1',
+        content: 'Reply body',
+      })
+    );
+
+    // Reaction remove requires ADD_REACTIONS
+    const forbiddenUnreact = await app.inject({
+      method: 'DELETE',
+      url: '/channels/conv_space_1/messages/msg_1/reactions/%2B1',
+      headers: { Authorization: `Bot ${token}` },
+    });
+    expect(forbiddenUnreact.statusCode).toBe(403);
+
+    await botsService.installBot({
+      botId: bot.id,
+      targetId: 'space_1',
+      targetType: 'space',
+      permissions: serializePermissions(PermissionBits.SEND_MESSAGES | PermissionBits.ADD_REACTIONS),
+      installedBy: 'owner_dm',
+    });
+    const okUnreact = await app.inject({
+      method: 'DELETE',
+      url: '/channels/conv_space_1/messages/msg_1/reactions/%2B1',
+      headers: { Authorization: `Bot ${token}` },
+    });
+    expect(okUnreact.statusCode).toBe(204);
+    expect(bridge.removeBotReaction).toHaveBeenCalledWith('conv_space_1', 'msg_1', '+1', bot.id);
+
+    // Fetch user
+    const userRes = await app.inject({
+      method: 'GET',
+      url: '/users/user_shared',
+      headers: { Authorization: `Bot ${token}` },
+    });
+    expect(userRes.statusCode).toBe(200);
+    expect(userRes.json().user.id).toBe('user_shared');
+
+    // DM blocked if neither shared Space nor open DM nor user opt-in
+    const deniedDm = await app.inject({
+      method: 'POST',
+      url: '/users/user_stranger/messages',
+      headers: { Authorization: `Bot ${token}` },
+      payload: { content: 'Blocked hello' },
+    });
+    expect(deniedDm.statusCode).toBe(403);
+    expect(deniedDm.json().error.code).toBe('dm_not_allowed');
+
+    // DM allowed when user shares a Space
+    const sharedDm = await app.inject({
+      method: 'POST',
+      url: '/users/user_shared/messages',
+      headers: { Authorization: `Bot ${token}` },
+      payload: { content: 'Shared space DM' },
+    });
+    expect(sharedDm.statusCode).toBe(201);
+    expect(sharedDm.json().conversationId).toBe('dm_user_shared');
+
+    // DM allowed when user has DMs open ('everyone')
+    const openDm = await app.inject({
+      method: 'POST',
+      url: '/users/user_open/messages',
+      headers: { Authorization: `Bot ${token}` },
+      payload: { content: 'Open DM' },
+    });
+    expect(openDm.statusCode).toBe(201);
   });
 });

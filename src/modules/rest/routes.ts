@@ -4,9 +4,9 @@ import type { Db } from 'mongodb';
 import { z } from 'zod';
 import { PermissionBits } from '@nebron/permissions';
 import { env } from '../../config/env.js';
-import { getDb } from '../../plugins/mongo.js';
+import { getBotInstallsCollection, getDb } from '../../plugins/mongo.js';
 import { BotTokenBucketLimiter } from '../../plugins/rate-limit.js';
-import { BadRequestError, ForbiddenError } from '../../utils/errors.js';
+import { BadRequestError, ForbiddenError, NotFoundError } from '../../utils/errors.js';
 import { BotsService, defaultBotsService } from '../bots/service.js';
 import { defaultPlatformBridge, type PlatformBridge } from '../bridges/platform-bridge.js';
 import { GatewayIntentBits, hasIntent } from '../gateway/protocol.js';
@@ -18,6 +18,8 @@ const sendMessageBodySchema = z.object({
   panels: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
   embeds: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
   components: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
+  message_reference: z.object({ message_id: z.string().min(1) }).optional(),
+  replyToId: z.string().min(1).optional(),
 });
 
 const editMessageBodySchema = z.object({
@@ -85,11 +87,13 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
           requiredBit: PermissionBits.SEND_MESSAGES,
         });
 
+        const replyToId = body.message_reference?.message_id ?? body.replyToId ?? null;
         const message = await bridge.sendBotMessage(id, {
           senderId: bot.botId,
           content: body.content,
           cards,
           panels,
+          ...(replyToId ? { replyToId } : {}),
           botName: bot.name,
           botAvatarUrl: bot.avatarUrl,
         });
@@ -388,6 +392,147 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
 
         await bridge.addBotReaction(id, msgId, decodeURIComponent(emoji), bot.botId);
         return reply.status(204).send();
+      }
+    );
+
+    app.delete(
+      '/channels/:id/messages/:msgId/reactions/:emoji',
+      {
+        schema: {
+          description: 'Remove a reaction added by the bot from a message',
+          tags: ['REST'],
+          security: [{ botToken: [] }],
+        },
+      },
+      async (request, reply) => {
+        const { id, msgId, emoji } = request.params as {
+          id: string;
+          msgId: string;
+          emoji: string;
+        };
+        const bot = request.bot!;
+
+        await assertChannelPermission({
+          db: resolveDb(),
+          bridge,
+          botId: bot.botId,
+          channelId: id,
+          requiredBit: PermissionBits.ADD_REACTIONS,
+        });
+
+        await bridge.removeBotReaction(id, msgId, decodeURIComponent(emoji), bot.botId);
+        return reply.status(204).send();
+      }
+    );
+
+    app.get(
+      '/users/:userId',
+      {
+        schema: {
+          description: 'Fetch a Nebron user or bot profile by ID',
+          tags: ['Users'],
+          security: [{ botToken: [] }],
+        },
+      },
+      async (request) => {
+        const { userId } = request.params as { userId: string };
+        const botProfile = await botsService.getBotById(userId).catch(() => null);
+        if (botProfile) {
+          return {
+            user: {
+              id: botProfile.id,
+              userId: botProfile.id,
+              username: botProfile.name,
+              name: botProfile.name,
+              avatarUrl: botProfile.avatarUrl,
+              isBot: true,
+            },
+          };
+        }
+
+        const profile = await bridge.getUserProfile(userId);
+        if (!profile) {
+          throw new NotFoundError('User not found', 'user_not_found');
+        }
+        return { user: profile };
+      }
+    );
+
+    app.post(
+      '/users/:userId/messages',
+      {
+        schema: {
+          description:
+            'Send a direct message from the bot to a user (requires shared Space, explicit opt-in, or open DMs)',
+          tags: ['DMs'],
+          security: [{ botToken: [] }],
+        },
+      },
+      async (request, reply) => {
+        const { userId } = request.params as { userId: string };
+        const body = sendMessageBodySchema.parse(request.body ?? {});
+        const cards = body.cards ?? body.embeds;
+        const panels = body.panels ?? body.components;
+        if (
+          !body.content.trim() &&
+          !(cards && cards.length > 0) &&
+          !(panels && panels.length > 0)
+        ) {
+          throw new BadRequestError(
+            'Message must contain content, cards, or panels',
+            'empty_message'
+          );
+        }
+
+        const bot = request.bot!;
+        const db = resolveDb();
+        const installsCol = getBotInstallsCollection(db);
+
+        const userInstall = await installsCol.findOne({
+          botId: bot.botId,
+          targetId: userId,
+          targetType: 'user',
+        });
+
+        let allowed = Boolean(userInstall);
+        if (!allowed) {
+          const spaceInstalls = await installsCol
+            .find({ botId: bot.botId, targetType: 'space' })
+            .toArray();
+          const spaceIds = spaceInstalls.map((s) => s.targetId).filter(Boolean);
+          if (spaceIds.length > 0) {
+            allowed = await bridge.checkUserSharesSpace(userId, spaceIds);
+          }
+        }
+
+        if (!allowed) {
+          const policy = await bridge.getUserDmPolicy(userId);
+          allowed = policy === 'everyone';
+        }
+
+        if (!allowed) {
+          throw new ForbiddenError(
+            'Bot cannot DM this user without a shared Space or open DM policy',
+            'dm_not_allowed'
+          );
+        }
+
+        const replyToId = body.message_reference?.message_id ?? body.replyToId ?? null;
+        const dmResult = await bridge.sendBotDirectMessage(userId, {
+          senderId: bot.botId,
+          content: body.content,
+          cards,
+          panels,
+          ...(replyToId ? { replyToId } : {}),
+          botName: bot.name,
+          botAvatarUrl: bot.avatarUrl,
+        });
+
+        await botsService.incrementStats(bot.botId, { messageCount: 1 });
+        return reply.status(201).send({
+          data: dmResult.message,
+          conversationId: dmResult.conversationId,
+        });
       }
     );
 
