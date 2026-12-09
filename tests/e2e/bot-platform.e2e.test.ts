@@ -587,4 +587,90 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
     expect(voiceStream.token.split('.')).toHaveLength(3);
     await voiceStream.leave();
   });
+
+  it('10. Stage 3 Full Chain: Agent connects -> sets Presence -> onMessage sends CardBuilder + ClickableBuilder -> user clicks -> Agent handles onAction', async () => {
+    const { bot, token } = await provisionInstalledBot(
+      PermissionBits.VIEW_CHANNEL | PermissionBits.SEND_MESSAGES
+    );
+    const aliceJwt = await signUserJwt('user_alice');
+
+    sdkAgent = new Agent({
+      scopes: [Scopes.Spaces, Scopes.Messages, Scopes.MessageContent, Scopes.Actions],
+      baseUrl,
+    });
+
+    const actionHandled = new Promise<string>((resolve) => {
+      sdkAgent!.onAction('launch_btn', async (action) => {
+        expect(action.isClickable()).toBe(true);
+        await action.reply({ content: 'Launched via onAction!', ephemeral: true });
+        resolve(action.clickableId || action.customId || '');
+      });
+    });
+
+    sdkAgent.onMessage(async (msg) => {
+      if (msg.encrypted || msg.content !== '!launch') return;
+      const card = new CardBuilder()
+        .setTitle('Mission Control')
+        .setDescription('Press Launch to begin')
+        .setColor('#10b981');
+      const clickable = new ClickableBuilder()
+        .setId('launch_btn')
+        .setLabel('Launch')
+        .setStyle('Primary');
+      const panel = new PanelBuilder().addClickable(clickable);
+
+      await msg.reply({
+        content: 'Ready for takeoff',
+        cards: [card],
+        panels: [panel],
+      });
+    });
+
+    await sdkAgent.login(token);
+    sdkAgent.setPresence({ status: 'dnd', activity: 'Monitoring launches' });
+    await new Promise((r) => setTimeout(r, 60));
+
+    const presCheck = await app!.inject({
+      method: 'GET',
+      url: `/bots/presence?botIds=${bot.id}`,
+    });
+    expect(presCheck.statusCode).toBe(200);
+    expect(presCheck.json().presences[bot.id].status).toBe('dnd');
+    expect(presCheck.json().presences[bot.id].activity).toBe('Monitoring launches');
+
+    await eventDispatcher.handlePlatformEvent('chat.message.created', {
+      messageId: 'u_launch_1',
+      conversationId: 'conv_plain_1',
+      spaceId: 'space_e2e_main',
+      senderId: 'user_alice',
+      bodyPreview: '!launch',
+      encrypted: false,
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    const botCardMsg = channelMessages.find((m) => m.content === 'Ready for takeoff');
+    expect(botCardMsg).toBeTruthy();
+    expect(botCardMsg!.cards?.[0]?.title).toBe('Mission Control');
+    expect((botCardMsg!.panels?.[0] as any)?.components?.[0]?.id).toBe('launch_btn');
+
+    const clickRes = await app!.inject({
+      method: 'POST',
+      url: '/bot-gateway/interactions',
+      headers: { Authorization: `Bearer ${aliceJwt}` },
+      payload: {
+        type: 'clickable',
+        botId: bot.id,
+        conversationId: 'conv_plain_1',
+        messageId: botCardMsg!.id,
+        id: 'launch_btn',
+      },
+    });
+    expect(clickRes.statusCode).toBe(201);
+    expect(await actionHandled).toBe('launch_btn');
+    expect(
+      userEphemeralInbox.some(
+        (m) => m.content === 'Launched via onAction!' && m.ephemeral && m.targetUserId === 'user_alice'
+      )
+    ).toBe(true);
+  });
 });
