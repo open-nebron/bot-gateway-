@@ -173,6 +173,7 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
     const gatewayHub = new BotGatewayHub({
       db,
       botsService,
+      bridge,
       wsRateLimiter: new BotTokenBucketLimiter({ capacity: 120, windowMs: 60_000 }),
     });
     eventDispatcher = new BotEventDispatcher({ db, hub: gatewayHub });

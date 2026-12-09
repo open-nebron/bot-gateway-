@@ -4,6 +4,7 @@ import type { FastifyInstance } from 'fastify';
 import WebSocket from 'ws';
 import { PermissionBits, serializePermissions } from '@nebron/permissions';
 import { buildApp } from '../src/app.js';
+import type { ConversationMeta, PlatformBridge } from '../src/modules/bridges/platform-bridge.js';
 import { BotsService } from '../src/modules/bots/service.js';
 import { BotGatewayHub } from '../src/modules/gateway/hub.js';
 import { BotEventDispatcher } from '../src/modules/gateway/dispatcher.js';
@@ -67,10 +68,12 @@ describe('bot-gateway WebSocket Gateway, intents, heartbeat, sharding, E2E rule,
     sweepIntervalMs?: number;
     wsCapacity?: number;
     webhookFetch?: typeof fetch;
+    bridge?: PlatformBridge;
   } = {}) {
     const gatewayHub = new BotGatewayHub({
       db,
       botsService,
+      bridge: options.bridge,
       heartbeatTimeoutMs: options.heartbeatTimeoutMs ?? 45_000,
       sweepIntervalMs: options.sweepIntervalMs ?? 5_000,
       wsRateLimiter: new BotTokenBucketLimiter({
@@ -80,7 +83,7 @@ describe('bot-gateway WebSocket Gateway, intents, heartbeat, sharding, E2E rule,
       webhookFetch: options.webhookFetch,
     });
     const eventDispatcher = new BotEventDispatcher({ db, hub: gatewayHub });
-    app = await buildApp({ db, botsService, gatewayHub, eventDispatcher });
+    app = await buildApp({ db, botsService, bridge: options.bridge, gatewayHub, eventDispatcher });
     const addr = await app.listen({ port: 0, host: '127.0.0.1' });
     baseWsUrl = addr.replace(/^http/, 'ws');
     return { gatewayHub, eventDispatcher };
@@ -452,5 +455,115 @@ describe('bot-gateway WebSocket Gateway, intents, heartbeat, sharding, E2E rule,
       .update(JSON.stringify(webhookRequests[0].body))
       .digest('hex');
     expect(webhookRequests[0].headers['x-nebron-signature-256']).toBe(`sha256=${expectedSig}`);
+  });
+
+  it('handles WS Voice Opcode 4 (join -> Opcode 5 server update) and Opcode 6 state updates, enforcing CONNECT & SPEAK', async () => {
+    const stubBridge: Partial<PlatformBridge> = {
+      getConversationMeta: async (id: string): Promise<ConversationMeta> => ({
+        id,
+        kind: 'channel',
+        name: 'voice-lounge',
+        spaceId: 'space_vc_1',
+        channelId: id,
+        memberIds: ['user_1'],
+        encryptionLocked: false,
+      }),
+    };
+    const { gatewayHub } = await startServer({ bridge: stubBridge as PlatformBridge });
+
+    const { bot: speakBot, token: speakToken } = await botsService.createBot({
+      ownerId: 'owner_vc',
+      name: 'MusicBot',
+      flags: GatewayIntentBits.GUILDS | GatewayIntentBits.VOICE_CONNECT,
+    });
+    await botsService.installBot({
+      botId: speakBot.id,
+      targetId: 'space_vc_1',
+      targetType: 'space',
+      permissions: serializePermissions(PermissionBits.CONNECT | PermissionBits.SPEAK),
+      installedBy: 'owner_vc',
+    });
+
+    const { bot: listenOnlyBot, token: listenOnlyToken } = await botsService.createBot({
+      ownerId: 'owner_vc2',
+      name: 'ListenerBot',
+      flags: GatewayIntentBits.GUILDS | GatewayIntentBits.VOICE_CONNECT,
+    });
+    await botsService.installBot({
+      botId: listenOnlyBot.id,
+      targetId: 'space_vc_1',
+      targetType: 'space',
+      permissions: serializePermissions(PermissionBits.CONNECT),
+      installedBy: 'owner_vc2',
+    });
+
+    const ws1 = new WebSocket(`${baseWsUrl}/gateway`, {
+      headers: { Authorization: `Bot ${speakToken}` },
+    });
+    await nextMessage(ws1, (f) => f.t === 'READY');
+
+    ws1.send(
+      JSON.stringify({
+        op: GatewayOpcode.VOICE_STATE_UPDATE,
+        d: { channel_id: 'vc_lounge_1', self_mute: false, self_deaf: false },
+      })
+    );
+    const op5 = await nextMessage(ws1, (f) => f.op === GatewayOpcode.VOICE_SERVER_UPDATE);
+    expect((op5.d as any).channel_id).toBe('vc_lounge_1');
+    expect((op5.d as any).room_name).toBe('space-voice-vc_lounge_1');
+    expect(typeof (op5.d as any).token).toBe('string');
+    expect((op5.d as any).can_speak).toBe(true);
+
+    // Opcode 6 -> mute & deafen state update
+    ws1.send(
+      JSON.stringify({
+        op: GatewayOpcode.VOICE_STATE_MODIFY,
+        d: { self_mute: true, self_deaf: true },
+      })
+    );
+    const vsDispatch = await nextMessage(ws1, (f) => f.t === 'VOICE_STATE_UPDATE');
+    expect((vsDispatch.d as any).self_mute).toBe(true);
+    expect((vsDispatch.d as any).self_deaf).toBe(true);
+    expect(gatewayHub.getBotVoiceState(speakBot.id)).toMatchObject({
+      channelId: 'vc_lounge_1',
+      selfMute: true,
+      selfDeaf: true,
+      canSpeak: true,
+    });
+
+    // POST /voice/speak succeeds with CONNECT + SPEAK
+    const speakOk = await app!.inject({
+      method: 'POST',
+      url: '/channels/vc_lounge_1/voice/speak',
+      headers: { Authorization: `Bot ${speakToken}` },
+      payload: { type: 'tts', text: 'Hello VC' },
+    });
+    expect(speakOk.statusCode).toBe(200);
+
+    // Listen-only bot gets can_speak: false on Op 5 and 403 on /voice/speak
+    const ws2 = new WebSocket(`${baseWsUrl}/gateway`, {
+      headers: { Authorization: `Bot ${listenOnlyToken}` },
+    });
+    await nextMessage(ws2, (f) => f.t === 'READY');
+    ws2.send(
+      JSON.stringify({
+        op: GatewayOpcode.VOICE_STATE_UPDATE,
+        d: { channel_id: 'vc_lounge_1', self_mute: false, self_deaf: false },
+      })
+    );
+    const op5ListenOnly = await nextMessage(ws2, (f) => f.op === GatewayOpcode.VOICE_SERVER_UPDATE);
+    expect((op5ListenOnly.d as any).can_speak).toBe(false);
+
+    const speakDenied = await app!.inject({
+      method: 'POST',
+      url: '/channels/vc_lounge_1/voice/speak',
+      headers: { Authorization: `Bot ${listenOnlyToken}` },
+      payload: { type: 'tts', text: 'Blocked' },
+    });
+    expect(speakDenied.statusCode).toBe(403);
+    expect(speakDenied.json().error.code).toBe('missing_permissions');
+
+    ws1.close();
+    ws2.close();
   });
 });

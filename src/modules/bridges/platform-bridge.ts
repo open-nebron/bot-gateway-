@@ -168,7 +168,39 @@ export class HttpPlatformBridge implements PlatformBridge {
       throw new ServiceUnavailableError('Chat service unavailable');
     }
 
-    if (res.status === 404) return null;
+    if (res.status === 404 || res.status === 400) {
+      if (/^[0-9a-fA-F]{24}$/.test(conversationId)) {
+        try {
+          const spRes = await fetch(
+            `${this.spacesUrl}/internal/channels/${encodeURIComponent(conversationId)}`,
+            {
+              headers: { 'x-internal-token': this.internalToken },
+              signal: AbortSignal.timeout(3000),
+            }
+          );
+          if (spRes.ok) {
+            const meta = (await spRes.json()) as {
+              id: string;
+              spaceId: string;
+              kind: string;
+              conversationId?: string | null;
+            };
+            return {
+              id: meta.conversationId ?? meta.id,
+              kind: 'channel',
+              name: meta.kind,
+              spaceId: meta.spaceId,
+              channelId: meta.id,
+              memberIds: [],
+              encryptionLocked: false,
+            };
+          }
+        } catch {
+          // Fall through to null/not found
+        }
+      }
+      if (res.status === 404) return null;
+    }
     if (!res.ok) {
       await parseErrorAndThrow(res, `Failed loading conversation ${conversationId}`);
     }

@@ -13,7 +13,7 @@ import { createOAuth2Routes } from './modules/oauth2/routes.js';
 import { createBotRestRoutes } from './modules/rest/routes.js';
 import { createInteractionsRoutes } from './modules/interactions/routes.js';
 import { BotsService, defaultBotsService } from './modules/bots/service.js';
-import type { PlatformBridge } from './modules/bridges/platform-bridge.js';
+import { defaultPlatformBridge, type PlatformBridge } from './modules/bridges/platform-bridge.js';
 import { BotGatewayHub } from './modules/gateway/hub.js';
 import { BotEventDispatcher } from './modules/gateway/dispatcher.js';
 
@@ -75,11 +75,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
   const botsService =
     options.botsService ?? (options.db ? new BotsService(options.db) : defaultBotsService);
+  const bridge = options.bridge ?? defaultPlatformBridge;
   const gatewayHub =
     options.gatewayHub ??
     new BotGatewayHub({
       db: options.db,
       botsService,
+      bridge,
     });
   const eventDispatcher =
     options.eventDispatcher ??

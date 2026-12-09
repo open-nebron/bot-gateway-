@@ -1,9 +1,7 @@
 import type { FastifyInstance, FastifyPluginAsync } from 'fastify';
-import { SignJWT } from 'jose';
 import type { Db } from 'mongodb';
 import { z } from 'zod';
-import { PermissionBits } from '@nebron/permissions';
-import { env } from '../../config/env.js';
+import { hasPermission, PermissionBits } from '@nebron/permissions';
 import { getBotInstallsCollection, getDb } from '../../plugins/mongo.js';
 import { BotTokenBucketLimiter } from '../../plugins/rate-limit.js';
 import { BadRequestError, ForbiddenError, NotFoundError } from '../../utils/errors.js';
@@ -11,6 +9,7 @@ import { BotsService, defaultBotsService } from '../bots/service.js';
 import { defaultPlatformBridge, type PlatformBridge } from '../bridges/platform-bridge.js';
 import { GatewayIntentBits, hasIntent } from '../gateway/protocol.js';
 import { assertChannelPermission, assertSpacePermission } from '../permissions/guard.js';
+import { mintBotLiveKitToken } from '../voice/token.js';
 
 const sendMessageBodySchema = z.object({
   content: z.string().max(4000).optional().default(''),
@@ -592,7 +591,7 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
           );
         }
 
-        await assertChannelPermission({
+        const { install } = await assertChannelPermission({
           db: resolveDb(),
           bridge,
           botId: bot.botId,
@@ -600,36 +599,66 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
           requiredBit: PermissionBits.CONNECT,
         });
 
-        const roomName = `space-voice-${id}`;
-        const identity = `bot:${bot.botId}`;
-        const nowSec = Math.floor(Date.now() / 1000);
-        const secretKey = new TextEncoder().encode(env.LIVEKIT_API_SECRET);
-
-        const token = await new SignJWT({
-          name: bot.name,
-          metadata: JSON.stringify({ isBot: true, botId: bot.botId }),
-          video: {
-            roomJoin: true,
-            room: roomName,
-            canPublish: true,
-            canSubscribe: true,
-            canPublishData: true,
-          },
-        })
-          .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
-          .setIssuer(env.LIVEKIT_API_KEY)
-          .setSubject(identity)
-          .setJti(identity)
-          .setNotBefore(nowSec)
-          .setExpirationTime(nowSec + env.LIVEKIT_TOKEN_TTL_SECONDS)
-          .sign(secretKey);
+        const canSpeak = hasPermission(install.permissions, PermissionBits.SPEAK);
+        const lk = await mintBotLiveKitToken({
+          botId: bot.botId,
+          botName: bot.name,
+          channelId: id,
+          canSpeak,
+        });
 
         return {
-          token,
-          livekitUrl: env.LIVEKIT_PUBLIC_URL,
-          roomName,
+          token: lk.token,
+          livekitUrl: lk.livekitUrl,
+          roomName: lk.roomName,
           channelId: id,
+          canSpeak,
           codec: 'pcm',
+          sampleRate: 48000,
+          channels: 2,
+        };
+      }
+    );
+
+    app.post(
+      '/channels/:id/voice/speak',
+      {
+        schema: {
+          description: 'Validate voice.speak permission and prepare bot voice/TTS playback',
+          tags: ['Voice'],
+          security: [{ botToken: [] }],
+        },
+      },
+      async (request) => {
+        const { id } = request.params as { id: string };
+        const body = z
+          .object({
+            text: z.string().min(1).max(2000).optional(),
+            type: z.enum(['tts', 'stream', 'pcm']).optional().default('tts'),
+          })
+          .parse(request.body ?? {});
+        const bot = request.bot!;
+
+        if (!hasIntent(bot.flags ?? 0, GatewayIntentBits.VOICE_CONNECT)) {
+          throw new ForbiddenError(
+            'Bot lacks the voice.connect scope (GatewayIntentBits.VOICE_CONNECT)',
+            'missing_scope'
+          );
+        }
+
+        await assertChannelPermission({
+          db: resolveDb(),
+          bridge,
+          botId: bot.botId,
+          channelId: id,
+          requiredBit: PermissionBits.CONNECT | PermissionBits.SPEAK,
+        });
+
+        return {
+          ok: true,
+          channelId: id,
+          type: body.type,
+          text: body.text ?? null,
           sampleRate: 48000,
           channels: 2,
         };

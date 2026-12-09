@@ -2,6 +2,9 @@ export const GatewayOpcode = {
   DISPATCH: 0,
   HEARTBEAT: 1,
   PRESENCE_UPDATE: 3,
+  VOICE_STATE_UPDATE: 4,
+  VOICE_SERVER_UPDATE: 5,
+  VOICE_STATE_MODIFY: 6,
   HELLO: 10,
   HEARTBEAT_ACK: 11,
 } as const;

@@ -4,6 +4,7 @@ import type { Socket } from 'node:net';
 import { URL } from 'node:url';
 import type { Db } from 'mongodb';
 import { WebSocket, WebSocketServer } from 'ws';
+import { hasPermission, PermissionBits } from '@nebron/permissions';
 import { env } from '../../config/env.js';
 import type { AuthBot } from '../../plugins/jwt.js';
 import {
@@ -14,9 +15,14 @@ import {
 } from '../../plugins/mongo.js';
 import { BotTokenBucketLimiter } from '../../plugins/rate-limit.js';
 import { BotsService, defaultBotsService } from '../bots/service.js';
+import { defaultPlatformBridge, type PlatformBridge } from '../bridges/platform-bridge.js';
+import { assertChannelPermission, assertSpacePermission } from '../permissions/guard.js';
+import { mintBotLiveKitToken } from '../voice/token.js';
 import {
   computeShardId,
+  GatewayIntentBits,
   GatewayOpcode,
+  hasIntent,
   type GatewayEventName,
   type GatewayFrame,
 } from './protocol.js';
@@ -34,9 +40,21 @@ export interface GatewayConnection {
   sessionId: string;
 }
 
+export interface BotVoiceState {
+  botId: string;
+  channelId: string | null;
+  spaceId: string | null;
+  roomName: string | null;
+  selfMute: boolean;
+  selfDeaf: boolean;
+  canSpeak: boolean;
+  updatedAt: string;
+}
+
 export interface BotGatewayHubOptions {
   db?: Db;
   botsService?: BotsService;
+  bridge?: PlatformBridge;
   wsRateLimiter?: BotTokenBucketLimiter;
   heartbeatIntervalMs?: number;
   heartbeatTimeoutMs?: number;
@@ -47,6 +65,7 @@ export interface BotGatewayHubOptions {
 export class BotGatewayHub {
   private readonly customDb?: Db;
   private readonly botsService: BotsService;
+  private readonly bridge: PlatformBridge;
   private readonly wsRateLimiter: BotTokenBucketLimiter;
   private readonly heartbeatIntervalMs: number;
   private readonly heartbeatTimeoutMs: number;
@@ -61,6 +80,7 @@ export class BotGatewayHub {
     string,
     { status: 'online' | 'idle' | 'dnd'; activity: string | null; updatedAt: string }
   >();
+  private readonly voiceStatesByBot = new Map<string, BotVoiceState>();
   private serverAttached: Server | null = null;
   private readonly upgradeHandler: (
     request: IncomingMessage,
@@ -72,6 +92,7 @@ export class BotGatewayHub {
     this.customDb = options.db;
     this.botsService =
       options.botsService ?? (options.db ? new BotsService(options.db) : defaultBotsService);
+    this.bridge = options.bridge ?? defaultPlatformBridge;
     this.wsRateLimiter =
       options.wsRateLimiter ??
       new BotTokenBucketLimiter({
@@ -235,6 +256,7 @@ export class BotGatewayHub {
         if (set.size === 0) {
           this.connectionsByBot.delete(bot.botId);
           this.presenceByBot.delete(bot.botId);
+          this.voiceStatesByBot.delete(bot.botId);
         }
       }
     };
@@ -326,7 +348,184 @@ export class BotGatewayHub {
         activity,
         updatedAt: new Date().toISOString(),
       });
+    } else if (parsed.op === GatewayOpcode.VOICE_STATE_UPDATE) {
+      const payload = (parsed.d ?? {}) as {
+        channel_id?: unknown;
+        channelId?: unknown;
+        space_id?: unknown;
+        spaceId?: unknown;
+        self_mute?: unknown;
+        self_deaf?: unknown;
+      };
+      const rawChannel =
+        payload.channel_id !== undefined ? payload.channel_id : payload.channelId;
+      const channelId =
+        typeof rawChannel === 'string' && rawChannel.trim() ? rawChannel.trim() : null;
+      const rawSpace = payload.space_id !== undefined ? payload.space_id : payload.spaceId;
+      const spaceId =
+        typeof rawSpace === 'string' && rawSpace.trim() ? rawSpace.trim() : null;
+      void this.handleVoiceStateUpdate(conn, {
+        channelId,
+        spaceId,
+        selfMute: Boolean(payload.self_mute),
+        selfDeaf: Boolean(payload.self_deaf),
+      });
+    } else if (parsed.op === GatewayOpcode.VOICE_STATE_MODIFY) {
+      const payload = (parsed.d ?? {}) as {
+        self_mute?: unknown;
+        self_deaf?: unknown;
+      };
+      const prev = this.voiceStatesByBot.get(conn.bot.botId);
+      const next: BotVoiceState = {
+        botId: conn.bot.botId,
+        channelId: prev?.channelId ?? null,
+        spaceId: prev?.spaceId ?? null,
+        roomName: prev?.roomName ?? null,
+        selfMute:
+          payload.self_mute !== undefined
+            ? Boolean(payload.self_mute)
+            : (prev?.selfMute ?? false),
+        selfDeaf:
+          payload.self_deaf !== undefined
+            ? Boolean(payload.self_deaf)
+            : (prev?.selfDeaf ?? false),
+        canSpeak: prev?.canSpeak ?? false,
+        updatedAt: new Date().toISOString(),
+      };
+      this.voiceStatesByBot.set(conn.bot.botId, next);
+      if (next.channelId) {
+        this.sendFrame(conn.ws, {
+          op: GatewayOpcode.DISPATCH,
+          t: 'VOICE_STATE_UPDATE',
+          s: ++conn.seq,
+          d: {
+            botId: conn.bot.botId,
+            channelId: next.channelId,
+            spaceId: next.spaceId,
+            self_mute: next.selfMute,
+            self_deaf: next.selfDeaf,
+            muted: next.selfMute,
+            deafened: next.selfDeaf,
+            at: next.updatedAt,
+          },
+        });
+      }
     }
+  }
+
+  private async handleVoiceStateUpdate(
+    conn: GatewayConnection,
+    params: {
+      channelId: string | null;
+      spaceId: string | null;
+      selfMute: boolean;
+      selfDeaf: boolean;
+    }
+  ): Promise<void> {
+    if (!params.channelId) {
+      this.voiceStatesByBot.delete(conn.bot.botId);
+      this.sendFrame(conn.ws, {
+        op: GatewayOpcode.VOICE_SERVER_UPDATE,
+        d: {
+          channel_id: null,
+          connected: false,
+          self_mute: params.selfMute,
+          self_deaf: params.selfDeaf,
+        },
+      });
+      return;
+    }
+
+    if (!hasIntent(conn.bot.flags ?? 0, GatewayIntentBits.VOICE_CONNECT)) {
+      this.sendFrame(conn.ws, {
+        op: GatewayOpcode.VOICE_SERVER_UPDATE,
+        d: {
+          channel_id: params.channelId,
+          error: 'missing_scope',
+          message: 'Bot lacks the voice.connect scope (GatewayIntentBits.VOICE_CONNECT)',
+        },
+      });
+      return;
+    }
+
+    let spaceId: string | null = params.spaceId;
+    let canSpeak = false;
+    try {
+      const checked = await assertChannelPermission({
+        db: this.resolveDb(),
+        bridge: this.bridge,
+        botId: conn.bot.botId,
+        channelId: params.channelId,
+        requiredBit: PermissionBits.CONNECT,
+      }).catch(async (err) => {
+        if (err?.code === 'channel_not_found' && params.spaceId) {
+          const install = await assertSpacePermission({
+            db: this.resolveDb(),
+            botId: conn.bot.botId,
+            spaceId: params.spaceId,
+            requiredBit: PermissionBits.CONNECT,
+          });
+          return { conv: null, install };
+        }
+        throw err;
+      });
+      spaceId = checked.conv?.spaceId ?? params.spaceId ?? null;
+      canSpeak = hasPermission(checked.install.permissions, PermissionBits.SPEAK);
+    } catch (err: any) {
+      this.sendFrame(conn.ws, {
+        op: GatewayOpcode.VOICE_SERVER_UPDATE,
+        d: {
+          channel_id: params.channelId,
+          error: err?.code ?? 'forbidden',
+          message: err?.message ?? 'Insufficient voice permissions',
+        },
+      });
+      return;
+    }
+
+    const lk = await mintBotLiveKitToken({
+      botId: conn.bot.botId,
+      botName: conn.bot.name,
+      channelId: params.channelId,
+      canSpeak,
+      canListen: !params.selfDeaf,
+    });
+
+    const state: BotVoiceState = {
+      botId: conn.bot.botId,
+      channelId: params.channelId,
+      spaceId,
+      roomName: lk.roomName,
+      selfMute: params.selfMute,
+      selfDeaf: params.selfDeaf,
+      canSpeak,
+      updatedAt: new Date().toISOString(),
+    };
+    this.voiceStatesByBot.set(conn.bot.botId, state);
+
+    this.sendFrame(conn.ws, {
+      op: GatewayOpcode.VOICE_SERVER_UPDATE,
+      d: {
+        channel_id: params.channelId,
+        channelId: params.channelId,
+        space_id: spaceId,
+        room_name: lk.roomName,
+        roomName: lk.roomName,
+        livekit_url: lk.livekitUrl,
+        livekitUrl: lk.livekitUrl,
+        token: lk.token,
+        can_speak: canSpeak,
+        canSpeak,
+        self_mute: params.selfMute,
+        self_deaf: params.selfDeaf,
+        sampleRate: 48000,
+        channels: 2,
+      },
+    });
+  }
+
+  public getBotVoiceState(botId: string): BotVoiceState | null {
+    return this.voiceStatesByBot.get(botId) ?? null;
   }
 
   public getBotPresence(botId: string): {
