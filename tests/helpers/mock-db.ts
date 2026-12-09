@@ -17,8 +17,32 @@ function matchesFilter(doc: Record<string, any>, filter: Record<string, any>): b
         if (!ok) return false;
         continue;
       }
-      if ('$gt' in cond) {
-        if (!(val > cond.$gt)) return false;
+      if ('$gt' in cond || '$gte' in cond || '$lt' in cond || '$lte' in cond) {
+        const cmpVal = val instanceof Date ? val.getTime() : val;
+        if ('$gt' in cond) {
+          const rhs = cond.$gt instanceof Date ? cond.$gt.getTime() : cond.$gt;
+          if (!(cmpVal > rhs)) return false;
+        }
+        if ('$gte' in cond) {
+          const rhs = cond.$gte instanceof Date ? cond.$gte.getTime() : cond.$gte;
+          if (!(cmpVal >= rhs)) return false;
+        }
+        if ('$lt' in cond) {
+          const rhs = cond.$lt instanceof Date ? cond.$lt.getTime() : cond.$lt;
+          if (!(cmpVal < rhs)) return false;
+        }
+        if ('$lte' in cond) {
+          const rhs = cond.$lte instanceof Date ? cond.$lte.getTime() : cond.$lte;
+          if (!(cmpVal <= rhs)) return false;
+        }
+        continue;
+      }
+      if ('$regex' in cond) {
+        const re =
+          cond.$regex instanceof RegExp
+            ? cond.$regex
+            : new RegExp(String(cond.$regex), cond.$options ?? 'i');
+        if (!re.test(String(val ?? ''))) return false;
         continue;
       }
     }
@@ -49,10 +73,12 @@ class InMemoryCollection {
   }
 
   find(filter: Record<string, any> = {}) {
-    const matched = this.docs.filter((d) => matchesFilter(d, filter));
-    return {
+    let docs = this.docs.filter((d) => matchesFilter(d, filter));
+    let skipN = 0;
+    let limitN: number | null = null;
+    const cursor = {
       sort: (sortSpec: Record<string, 1 | -1>) => {
-        const sorted = [...matched].sort((a, b) => {
+        docs = [...docs].sort((a, b) => {
           for (const [field, dir] of Object.entries(sortSpec)) {
             const av = a[field] instanceof Date ? a[field].getTime() : a[field];
             const bv = b[field] instanceof Date ? b[field].getTime() : b[field];
@@ -61,12 +87,26 @@ class InMemoryCollection {
           }
           return 0;
         });
-        return {
-          toArray: async () => sorted,
-        };
+        return cursor;
       },
-      toArray: async () => matched,
+      skip: (n: number) => {
+        skipN = Math.max(0, n);
+        return cursor;
+      },
+      limit: (n: number) => {
+        limitN = Math.max(0, n);
+        return cursor;
+      },
+      toArray: async () => {
+        const sliced = docs.slice(skipN);
+        return limitN !== null ? sliced.slice(0, limitN) : sliced;
+      },
     };
+    return cursor;
+  }
+
+  async countDocuments(filter: Record<string, any> = {}) {
+    return this.docs.filter((d) => matchesFilter(d, filter)).length;
   }
 
   async findOneAndUpdate(

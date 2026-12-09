@@ -25,12 +25,20 @@ export interface AuthBot {
   isVerified: boolean;
   isBot: true;
   avatarUrl: string | null;
+  locale?: string;
+}
+
+export interface UserAppAuthContext {
+  userId: string;
+  botId: string;
+  scopes: string[];
 }
 
 declare module 'fastify' {
   interface FastifyRequest {
     user?: AuthUser;
     bot?: AuthBot;
+    userApp?: UserAppAuthContext;
   }
 }
 
@@ -186,6 +194,63 @@ export async function verifyAccessToken(token: string): Promise<AuthUser> {
       throw err;
     }
     throw new UnauthorizedError(err?.message || 'Invalid authentication token');
+  }
+}
+
+export async function verifyUserAppToken(token: string): Promise<UserAppAuthContext> {
+  if (!token) {
+    throw new UnauthorizedError('Missing User App access token');
+  }
+
+  const audiences = Array.from(new Set([env.JWT_AUDIENCE, 'bots', 'core', 'user_app']));
+  const issuers = Array.from(new Set([env.JWT_ISSUER, 'nebron-auth']));
+
+  const verifyWithSet = async () => {
+    const keySet = jwksService.getKeySet();
+    return jwtVerify(token, keySet, {
+      issuer: issuers,
+      audience: audiences,
+      algorithms: ['RS256'],
+    });
+  };
+
+  try {
+    let result;
+    try {
+      result = await verifyWithSet();
+    } catch (err: any) {
+      if (
+        err instanceof joseErrors.JWKSNoMatchingKey ||
+        err?.code === 'ERR_JWKS_NO_MATCHING_KEY' ||
+        err?.message === 'JWKS cache is empty or uninitialized'
+      ) {
+        await jwksService.fetchJwks();
+        result = await verifyWithSet();
+      } else {
+        throw err;
+      }
+    }
+
+    const { payload } = result;
+    const userId = ((payload as any).userId || payload.sub) as string | undefined;
+    const botId = (payload as any).botId as string | undefined;
+    const rawScopes = (payload as any).scopes;
+    const tokenType = (payload as any).tokenType;
+
+    if (!userId || !botId || (tokenType && tokenType !== 'user_app')) {
+      throw new UnauthorizedError('Invalid User App access token claims');
+    }
+
+    const scopes = Array.isArray(rawScopes)
+      ? rawScopes.map((s) => String(s)).filter(Boolean)
+      : [];
+
+    return { userId, botId, scopes };
+  } catch (err: any) {
+    if (err instanceof UnauthorizedError) {
+      throw err;
+    }
+    throw new UnauthorizedError(err?.message || 'Invalid User App access token');
   }
 }
 

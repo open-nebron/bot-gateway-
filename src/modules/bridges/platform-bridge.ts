@@ -11,6 +11,13 @@ export interface ConversationMeta {
   encryptionLocked: boolean;
 }
 
+export interface BotAttachmentInput {
+  fileKey: string;
+  filename: string;
+  contentType?: string;
+  size?: number;
+}
+
 export interface BotMessagePayload {
   senderId: string;
   content?: string;
@@ -18,6 +25,7 @@ export interface BotMessagePayload {
   panels?: Array<Record<string, unknown>>;
   embeds?: Array<Record<string, unknown>>;
   components?: Array<Record<string, unknown>>;
+  attachments?: BotAttachmentInput[];
   botName?: string;
   botAvatarUrl?: string | null;
   interactionId?: string;
@@ -114,6 +122,55 @@ export interface PlatformBridge {
     permissions: string;
     addedBy: string;
   }): Promise<{ spaceId: string; botId: string; encryptionEnabled: boolean; installed: boolean }>;
+  mintUserAppAccessToken(params: {
+    userId: string;
+    botId: string;
+    scopes: string[];
+  }): Promise<string>;
+  createUserAppPost(params: {
+    authorId: string;
+    body: string;
+    imageKey?: string | null;
+    viaBotId: string;
+    viaBotName?: string | null;
+  }): Promise<Record<string, unknown>>;
+  createUserAppComment(params: {
+    authorId: string;
+    postId: string;
+    body: string;
+    parentCommentId?: string | null;
+    viaBotId: string;
+    viaBotName?: string | null;
+  }): Promise<Record<string, unknown>>;
+  getUserUnreadNotifications(params: {
+    userId: string;
+    limit?: number;
+    before?: string;
+  }): Promise<Record<string, unknown>>;
+  sendUserAppMessage(
+    conversationId: string,
+    payload: BotMessagePayload & { viaBotId: string; viaBotName?: string | null }
+  ): Promise<Record<string, unknown>>;
+  createBotUploadSlot?(params: {
+    botId: string;
+    filename: string;
+    contentType?: string;
+    maxBytes?: number;
+  }): Promise<{
+    uploadUrl: string;
+    method: string;
+    postUrl?: string;
+    fields?: Record<string, string>;
+    fileKey: string;
+    filename: string;
+    publicUrl?: string | null;
+    expiresAt: string;
+    maxBytes: number;
+  }>;
+  updateBotThread?(
+    threadId: string,
+    payload: { senderId: string; archived?: boolean; locked?: boolean }
+  ): Promise<Record<string, unknown>>;
 }
 
 async function parseErrorAndThrow(res: Response, fallbackMsg: string): Promise<never> {
@@ -133,17 +190,23 @@ export class HttpPlatformBridge implements PlatformBridge {
   private readonly chatUrl: string;
   private readonly spacesUrl: string;
   private readonly coreUrl: string;
+  private readonly authUrl: string;
+  private readonly notificationsUrl: string;
   private readonly internalToken: string;
 
   constructor(options: {
     chatUrl?: string;
     spacesUrl?: string;
     coreUrl?: string;
+    authUrl?: string;
+    notificationsUrl?: string;
     internalToken?: string;
   } = {}) {
     this.chatUrl = (options.chatUrl ?? env.CHAT_URL).replace(/\/+$/, '');
     this.spacesUrl = (options.spacesUrl ?? env.SPACES_URL).replace(/\/+$/, '');
     this.coreUrl = (options.coreUrl ?? env.CORE_URL).replace(/\/+$/, '');
+    this.authUrl = (options.authUrl ?? env.AUTH_URL).replace(/\/+$/, '');
+    this.notificationsUrl = (options.notificationsUrl ?? env.NOTIFICATIONS_URL).replace(/\/+$/, '');
     this.internalToken = options.internalToken ?? env.INTERNAL_TOKEN;
   }
 
@@ -581,6 +644,158 @@ export class HttpPlatformBridge implements PlatformBridge {
       encryptionEnabled: boolean;
       installed: boolean;
     };
+  }
+
+  async mintUserAppAccessToken(params: {
+    userId: string;
+    botId: string;
+    scopes: string[];
+  }): Promise<string> {
+    const res = await fetch(`${this.authUrl}/internal/oauth2/user-app-token`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify(params),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) {
+      await parseErrorAndThrow(res, 'Failed to mint User App access token');
+    }
+    const json = (await res.json()) as { access_token?: string };
+    if (!json.access_token) {
+      throw new AppError(502, 'upstream_error', 'Auth service omitted access_token');
+    }
+    return json.access_token;
+  }
+
+  async createUserAppPost(params: {
+    authorId: string;
+    body: string;
+    imageKey?: string | null;
+    viaBotId: string;
+    viaBotName?: string | null;
+  }): Promise<Record<string, unknown>> {
+    const res = await fetch(`${this.coreUrl}/internal/user-app/posts`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify(params),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) {
+      await parseErrorAndThrow(res, 'Failed creating post via User App');
+    }
+    return (await res.json()) as Record<string, unknown>;
+  }
+
+  async createUserAppComment(params: {
+    authorId: string;
+    postId: string;
+    body: string;
+    parentCommentId?: string | null;
+    viaBotId: string;
+    viaBotName?: string | null;
+  }): Promise<Record<string, unknown>> {
+    const res = await fetch(`${this.coreUrl}/internal/user-app/comments`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify(params),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) {
+      await parseErrorAndThrow(res, 'Failed creating comment via User App');
+    }
+    return (await res.json()) as Record<string, unknown>;
+  }
+
+  async getUserUnreadNotifications(params: {
+    userId: string;
+    limit?: number;
+    before?: string;
+  }): Promise<Record<string, unknown>> {
+    const qs = new URLSearchParams();
+    qs.set('unreadOnly', 'true');
+    if (params.limit !== undefined) qs.set('limit', String(params.limit));
+    if (params.before) qs.set('before', params.before);
+
+    const res = await fetch(
+      `${this.notificationsUrl}/internal/users/${encodeURIComponent(params.userId)}/notifications?${qs.toString()}`,
+      {
+        method: 'GET',
+        headers: { 'x-internal-token': this.internalToken },
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    if (!res.ok) {
+      await parseErrorAndThrow(res, 'Failed fetching unread notifications via User App');
+    }
+    return (await res.json()) as Record<string, unknown>;
+  }
+
+  async sendUserAppMessage(
+    conversationId: string,
+    payload: BotMessagePayload & { viaBotId: string; viaBotName?: string | null }
+  ): Promise<Record<string, unknown>> {
+    const res = await fetch(
+      `${this.chatUrl}/internal/user-app/channels/${encodeURIComponent(conversationId)}/messages`,
+      {
+        method: 'POST',
+        headers: this.headers(),
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    if (!res.ok) {
+      await parseErrorAndThrow(res, 'Failed sending message via User App');
+    }
+    const json = (await res.json()) as { data?: Record<string, unknown> };
+    return json.data ?? {};
+  }
+
+  async createBotUploadSlot(params: {
+    botId: string;
+    filename: string;
+    contentType?: string;
+    maxBytes?: number;
+  }) {
+    const res = await fetch(`${this.coreUrl}/internal/bot/upload-slot`, {
+      method: 'POST',
+      headers: this.headers(),
+      body: JSON.stringify(params),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) {
+      await parseErrorAndThrow(res, 'Failed requesting presigned upload slot');
+    }
+    return (await res.json()) as {
+      uploadUrl: string;
+      method: string;
+      postUrl?: string;
+      fields?: Record<string, string>;
+      fileKey: string;
+      filename: string;
+      publicUrl?: string | null;
+      expiresAt: string;
+      maxBytes: number;
+    };
+  }
+
+  async updateBotThread(
+    threadId: string,
+    payload: { senderId: string; archived?: boolean; locked?: boolean }
+  ): Promise<Record<string, unknown>> {
+    const res = await fetch(
+      `${this.chatUrl}/internal/bot/threads/${encodeURIComponent(threadId)}`,
+      {
+        method: 'PATCH',
+        headers: this.headers(),
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(5000),
+      }
+    );
+    if (!res.ok) {
+      await parseErrorAndThrow(res, 'Failed updating thread state');
+    }
+    const json = (await res.json()) as { thread?: Record<string, unknown> };
+    return json.thread ?? {};
   }
 }
 

@@ -16,9 +16,11 @@ const envSchema = z
     JWT_ISSUER: z.string().min(1).default('nebron-auth'),
     JWT_AUDIENCE: z.string().min(1).default('bots'),
     INTERNAL_TOKEN: z.string().min(1).default('dev-internal-token-change-me'),
+    AUTH_URL: z.string().url().default('http://localhost:4001'),
     CHAT_URL: z.string().url().default('http://localhost:4003'),
     SPACES_URL: z.string().url().default('http://localhost:4005'),
     CORE_URL: z.string().url().default('http://localhost:4002'),
+    NOTIFICATIONS_URL: z.string().url().default('http://localhost:4008'),
     EVENTS_STREAM: z.string().min(1).default('nebron.events'),
     CONSUMER_GROUP: z.string().min(1).default('bot-gateway'),
     ALLOWED_ORIGINS: z

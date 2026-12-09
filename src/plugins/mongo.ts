@@ -11,6 +11,11 @@ export interface BotDocument {
   clientSecretHash: string;
   flags: number;
   isVerified: boolean;
+  isPublic?: boolean;
+  featured?: boolean;
+  category?: string;
+  locale?: string;
+  user_app_scopes?: string[];
   isBot: true;
   webhookUrl?: string | null;
   webhookSecret?: string | null;
@@ -29,6 +34,7 @@ export interface BotInstallDocument {
   targetId: string;
   targetType: BotInstallTargetType;
   permissions: string;
+  user_app_scopes?: string[];
   installedBy: string;
   createdAt: Date;
 }
@@ -64,8 +70,50 @@ export interface BotOAuthCodeDocument {
   targetId?: string;
   targetType?: BotInstallTargetType;
   userId?: string;
+  user_app_scopes?: string[];
   expiresAt: Date;
   usedAt?: Date | null;
+}
+
+export type BotAuditActionType =
+  | 'BAN_MEMBER'
+  | 'UNBAN_MEMBER'
+  | 'KICK_MEMBER'
+  | 'TIMEOUT_MEMBER'
+  | 'POST_CREATE'
+  | 'COMMENT_CREATE'
+  | 'MESSAGE_CREATE'
+  | 'MESSAGE_EDIT'
+  | 'MESSAGE_DELETE'
+  | 'ROLE_UPDATE'
+  | 'REACTION_ADD'
+  | 'REACTION_REMOVE'
+  | 'THREAD_CREATE'
+  | 'THREAD_UPDATE'
+  | 'NOTIFICATIONS_READ'
+  | 'USER_APP_AUTHORIZE'
+  | 'USER_APP_REVOKE'
+  | 'WEBHOOK_EXECUTE';
+
+export interface BotAuditLogDocument {
+  _id?: ObjectId;
+  botId: string;
+  actorId: string;
+  actionType: BotAuditActionType | string;
+  targetId: string;
+  metadata?: Record<string, unknown>;
+  createdAt: Date;
+}
+
+export interface BotIncomingWebhookDocument {
+  _id?: ObjectId;
+  webhookId: string;
+  botId: string;
+  channelId: string;
+  name: string;
+  tokenHash: string;
+  createdBy: string;
+  createdAt: Date;
 }
 
 let client: MongoClient | null = null;
@@ -121,6 +169,17 @@ export async function ensureIndexes(database: Db): Promise<void> {
     { expiresAt: 1 },
     { expireAfterSeconds: 0, name: 'idx_bot_oauth_codes_ttl' }
   );
+
+  const auditLogs = database.collection<BotAuditLogDocument>('bot_audit_logs');
+  await auditLogs.createIndex({ botId: 1, createdAt: -1 }, { name: 'idx_bot_audit_bot_created' });
+  await auditLogs.createIndex({ botId: 1, actionType: 1 }, { name: 'idx_bot_audit_bot_action' });
+
+  const incomingWebhooks = database.collection<BotIncomingWebhookDocument>('bot_incoming_webhooks');
+  await incomingWebhooks.createIndex(
+    { webhookId: 1 },
+    { unique: true, name: 'idx_bot_webhooks_id_unique' }
+  );
+  await incomingWebhooks.createIndex({ botId: 1 }, { name: 'idx_bot_webhooks_botId' });
 }
 
 export function getDb(): Db {
@@ -150,6 +209,18 @@ export function getBotOAuthCodesCollection(
   database: Db = getDb()
 ): Collection<BotOAuthCodeDocument> {
   return database.collection<BotOAuthCodeDocument>('bot_oauth_codes');
+}
+
+export function getBotAuditLogsCollection(
+  database: Db = getDb()
+): Collection<BotAuditLogDocument> {
+  return database.collection<BotAuditLogDocument>('bot_audit_logs');
+}
+
+export function getBotIncomingWebhooksCollection(
+  database: Db = getDb()
+): Collection<BotIncomingWebhookDocument> {
+  return database.collection<BotIncomingWebhookDocument>('bot_incoming_webhooks');
 }
 
 export async function isMongoHealthy(): Promise<boolean> {

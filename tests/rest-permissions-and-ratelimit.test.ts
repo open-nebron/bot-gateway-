@@ -91,6 +91,11 @@ function createStubBridge(overrides: Partial<PlatformBridge> = {}): PlatformBrid
       encryptionEnabled: false,
       installed: true,
     })),
+    mintUserAppAccessToken: vi.fn(async () => 'stub_user_app_jwt'),
+    createUserAppPost: vi.fn(async (p) => ({ id: 'post_1', ...p })),
+    createUserAppComment: vi.fn(async (p) => ({ id: 'comment_1', ...p })),
+    getUserUnreadNotifications: vi.fn(async () => ({ notifications: [], unreadCount: 0, hasMore: false, nextCursor: null })),
+    sendUserAppMessage: vi.fn(async (id, p) => ({ id: 'msg_ua_1', conversationId: id, ...p })),
     ...overrides,
   };
 }

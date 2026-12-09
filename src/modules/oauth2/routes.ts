@@ -4,10 +4,12 @@ import { z } from 'zod';
 import { parsePermissions, serializePermissions } from '@nebron/permissions';
 import { env } from '../../config/env.js';
 import {
+  getBotInstallsCollection,
   getBotOAuthCodesCollection,
   getBotsCollection,
   getDb,
 } from '../../plugins/mongo.js';
+import { getRedisClient } from '../../plugins/redis.js';
 import {
   generateBotToken,
   generateOAuthCode,
@@ -16,6 +18,7 @@ import {
 } from '../../utils/crypto.js';
 import { BadRequestError, NotFoundError, UnauthorizedError } from '../../utils/errors.js';
 import { serializeBot } from '../bots/service.js';
+import { defaultPlatformBridge, type PlatformBridge } from '../bridges/platform-bridge.js';
 
 const authorizeQuerySchema = z.object({
   client_id: z.string().min(1),
@@ -24,6 +27,8 @@ const authorizeQuerySchema = z.object({
   redirect_uri: z.string().url().optional(),
   target_id: z.string().optional(),
   target_type: z.enum(['space', 'user']).optional(),
+  user_id: z.string().optional(),
+  user_app_scopes: z.string().optional(),
 });
 
 const tokenBodySchema = z.object({
@@ -32,14 +37,18 @@ const tokenBodySchema = z.object({
   client_secret: z.string().optional(),
   code: z.string().optional(),
   redirect_uri: z.string().url().optional(),
+  user_id: z.string().optional(),
+  user_app_scopes: z.array(z.string().min(1)).optional(),
 });
 
 export interface OAuth2RouteDeps {
   db?: Db;
+  bridge?: PlatformBridge;
 }
 
 export function createOAuth2Routes(deps: OAuth2RouteDeps = {}): FastifyPluginAsync {
   const resolveDb = () => deps.db ?? getDb();
+  const bridge = deps.bridge ?? defaultPlatformBridge;
 
   return async (app: FastifyInstance) => {
     app.get(
@@ -47,7 +56,7 @@ export function createOAuth2Routes(deps: OAuth2RouteDeps = {}): FastifyPluginAsy
       {
         schema: {
           description:
-            'Build a bot OAuth2 install URL and authorization code with client_id, scope=bot+applications.commands, permissions (BigInt), and redirect_uri',
+            'Build a bot or User App OAuth2 install URL and authorization code (supports scope=bot+applications.commands and scope=user_app)',
           tags: ['OAuth2'],
         },
       },
@@ -75,11 +84,22 @@ export function createOAuth2Routes(deps: OAuth2RouteDeps = {}): FastifyPluginAsy
         const redirectUri =
           query.redirect_uri ?? `${env.WEB_PUBLIC_URL.replace(/\/+$/, '')}/bots/callback`;
         const normalizedScope = query.scope.replace(/\+/g, ' ').trim();
-        const encodedScope = normalizedScope
-          .split(/\s+/)
-          .filter(Boolean)
-          .map(encodeURIComponent)
-          .join('+');
+        const scopeTokens = normalizedScope.split(/\s+/).filter(Boolean);
+        const isUserApp = scopeTokens.includes('user_app');
+        const resolvedTargetType = isUserApp ? 'user' : (query.target_type ?? 'space');
+        const resolvedTargetId = isUserApp
+          ? (query.user_id ?? query.target_id)
+          : query.target_id;
+        const requestedUserAppScopes = query.user_app_scopes
+          ? query.user_app_scopes
+              .split(/[,\s]+/)
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : Array.isArray(bot.user_app_scopes)
+            ? bot.user_app_scopes
+            : [];
+
+        const encodedScope = scopeTokens.map(encodeURIComponent).join('+');
 
         const code = generateOAuthCode();
         await getBotOAuthCodesCollection(db).insertOne({
@@ -89,8 +109,10 @@ export function createOAuth2Routes(deps: OAuth2RouteDeps = {}): FastifyPluginAsy
           redirectUri,
           scope: normalizedScope,
           permissions: permissionsBigInt,
-          targetId: query.target_id,
-          targetType: query.target_type,
+          targetId: resolvedTargetId,
+          targetType: resolvedTargetType,
+          userId: resolvedTargetType === 'user' ? resolvedTargetId : undefined,
+          user_app_scopes: requestedUserAppScopes,
           expiresAt: new Date(Date.now() + 10 * 60 * 1000),
           usedAt: null,
         });
@@ -102,6 +124,8 @@ export function createOAuth2Routes(deps: OAuth2RouteDeps = {}): FastifyPluginAsy
           client_id: query.client_id,
           scope: normalizedScope,
           permissions: permissionsBigInt,
+          target_type: resolvedTargetType,
+          user_app_scopes: requestedUserAppScopes,
           redirect_uri: redirectUri,
           code,
           bot: serializeBot(bot),
@@ -113,7 +137,8 @@ export function createOAuth2Routes(deps: OAuth2RouteDeps = {}): FastifyPluginAsy
       '/oauth2/token',
       {
         schema: {
-          description: 'Exchange an OAuth2 authorization code or client credentials for a Bearer bot_token',
+          description:
+            'Exchange an OAuth2 authorization code or client credentials for a Bearer bot_token and (for user_app) delegated access_token',
           tags: ['OAuth2'],
         },
       },
@@ -131,6 +156,10 @@ export function createOAuth2Routes(deps: OAuth2RouteDeps = {}): FastifyPluginAsy
         }
 
         let grantedScope = 'bot applications.commands';
+        let resolvedUserId = body.user_id;
+        let resolvedPermissions = '0';
+        let resolvedUserAppScopes: string[] =
+          body.user_app_scopes ?? (Array.isArray(bot.user_app_scopes) ? bot.user_app_scopes : []);
 
         if (body.grant_type === 'client_credentials') {
           if (!body.client_secret) {
@@ -172,6 +201,11 @@ export function createOAuth2Routes(deps: OAuth2RouteDeps = {}): FastifyPluginAsy
             throw new BadRequestError('redirect_uri mismatch', 'invalid_redirect_uri');
           }
           grantedScope = record.scope;
+          resolvedPermissions = record.permissions ?? '0';
+          resolvedUserId = resolvedUserId ?? record.userId ?? (record.targetType === 'user' ? record.targetId : undefined);
+          if (Array.isArray(record.user_app_scopes) && record.user_app_scopes.length > 0) {
+            resolvedUserAppScopes = record.user_app_scopes;
+          }
         }
 
         const botToken = generateBotToken();
@@ -185,9 +219,68 @@ export function createOAuth2Routes(deps: OAuth2RouteDeps = {}): FastifyPluginAsy
           }
         );
 
+        const scopeTokens = grantedScope.split(/\s+/).filter(Boolean);
+        const isUserApp = scopeTokens.includes('user_app');
+        let accessToken = botToken;
+
+        if (isUserApp) {
+          if (!resolvedUserId) {
+            throw new BadRequestError(
+              'user_id is required when exchanging a user_app authorization code',
+              'missing_user_id'
+            );
+          }
+
+          const botIdStr = bot._id.toString();
+          const finalScopes =
+            resolvedUserAppScopes.length > 0
+              ? resolvedUserAppScopes
+              : ['feed.write', 'chat.read', 'notifications.read'];
+
+          await getBotInstallsCollection(db).findOneAndUpdate(
+            { botId: botIdStr, targetId: resolvedUserId },
+            {
+              $set: {
+                targetType: 'user',
+                permissions: resolvedPermissions,
+                user_app_scopes: finalScopes,
+                installedBy: resolvedUserId,
+              },
+              $setOnInsert: {
+                botId: botIdStr,
+                targetId: resolvedUserId,
+                createdAt: new Date(),
+              },
+            },
+            { upsert: true, returnDocument: 'after' }
+          );
+
+          try {
+            await getRedisClient().del(`revoked:userapp:${resolvedUserId}:${botIdStr}`);
+          } catch {
+            // Redis optional in unit tests
+          }
+
+          accessToken = await bridge.mintUserAppAccessToken({
+            userId: resolvedUserId,
+            botId: botIdStr,
+            scopes: finalScopes,
+          });
+
+          return {
+            token_type: 'Bearer',
+            access_token: accessToken,
+            bot_token: botToken,
+            scope: grantedScope,
+            user_id: resolvedUserId,
+            scopes: finalScopes,
+            bot: serializeBot(bot),
+          };
+        }
+
         return {
           token_type: 'Bearer',
-          access_token: botToken,
+          access_token: accessToken,
           bot_token: botToken,
           scope: grantedScope,
           bot: serializeBot(bot),

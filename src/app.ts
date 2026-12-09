@@ -12,6 +12,9 @@ import { createBotsRoutes } from './modules/bots/routes.js';
 import { createOAuth2Routes } from './modules/oauth2/routes.js';
 import { createBotRestRoutes } from './modules/rest/routes.js';
 import { createInteractionsRoutes } from './modules/interactions/routes.js';
+import { createUserAppRoutes } from './modules/user-app/routes.js';
+import { createAuditAndWebhookRoutes } from './modules/audit/routes.js';
+import { createDirectoryRoutes } from './modules/directory/routes.js';
 import { BotsService, defaultBotsService } from './modules/bots/service.js';
 import { defaultPlatformBridge, type PlatformBridge } from './modules/bridges/platform-bridge.js';
 import { BotGatewayHub } from './modules/gateway/hub.js';
@@ -101,7 +104,16 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
 
   await app.register(createHealthRoutes(options.healthDeps));
   await app.register(createBotsRoutes(botsService, gatewayHub, options.bridge));
-  await app.register(createOAuth2Routes({ db: options.db }));
+  await app.register(createOAuth2Routes({ db: options.db, bridge: options.bridge }));
+  await app.register(createUserAppRoutes({ db: options.db, bridge: options.bridge }));
+  await app.register(createDirectoryRoutes({ db: options.db }));
+  await app.register(
+    createAuditAndWebhookRoutes({
+      db: options.db,
+      botsService,
+      bridge: options.bridge,
+    })
+  );
   await app.register(
     createBotRestRoutes({
       db: options.db,

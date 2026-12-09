@@ -28,6 +28,11 @@ export interface SerializedBot {
   teamMemberIds: string[];
   flags: number;
   isVerified: boolean;
+  isPublic: boolean;
+  featured: boolean;
+  category: string;
+  locale: string;
+  user_app_scopes: string[];
   isBot: true;
   webhookUrl: string | null;
   messageCount: number;
@@ -44,7 +49,12 @@ export function serializeBot(doc: BotDocument): SerializedBot {
     ownerId: doc.ownerId,
     teamMemberIds: Array.isArray(doc.teamMemberIds) ? doc.teamMemberIds : [doc.ownerId],
     flags: doc.flags,
-    isVerified: Boolean(doc.isVerified),
+    isVerified: Boolean(doc.isVerified) || (doc.flags & (1 << 9)) === (1 << 9),
+    isPublic: Boolean(doc.isPublic),
+    featured: Boolean(doc.featured),
+    category: doc.category || 'Utility',
+    locale: doc.locale || 'en-US',
+    user_app_scopes: Array.isArray(doc.user_app_scopes) ? doc.user_app_scopes : [],
     isBot: true,
     webhookUrl: doc.webhookUrl ?? null,
     messageCount: doc.messageCount ?? 0,
@@ -70,6 +80,10 @@ export class BotsService {
     description?: string;
     avatarUrl?: string | null;
     flags?: number;
+    user_app_scopes?: string[];
+    isPublic?: boolean;
+    featured?: boolean;
+    category?: string;
   }): Promise<{ bot: SerializedBot; token: string; clientSecret: string }> {
     const token = generateBotToken();
     const clientSecret = generateClientSecret();
@@ -84,6 +98,10 @@ export class BotsService {
       clientSecretHash: sha256Hex(clientSecret),
       flags: params.flags ?? 0,
       isVerified: false,
+      isPublic: Boolean(params.isPublic),
+      featured: Boolean(params.featured),
+      category: params.category?.trim() || 'Utility',
+      user_app_scopes: Array.isArray(params.user_app_scopes) ? params.user_app_scopes : [],
       isBot: true,
       webhookUrl: null,
       teamMemberIds: [params.ownerId],
@@ -118,6 +136,22 @@ export class BotsService {
       throw new NotFoundError('Bot not found', 'bot_not_found');
     }
     return serializeBot(doc);
+  }
+
+  async hasSpaceInstall(botId: string, spaceId: string): Promise<boolean> {
+    const existing = await getBotInstallsCollection(this.db()).findOne({
+      botId,
+      targetId: spaceId,
+      targetType: 'space',
+    });
+    return Boolean(existing);
+  }
+
+  async countSpaceInstalls(botId: string): Promise<number> {
+    return getBotInstallsCollection(this.db()).countDocuments({
+      botId,
+      targetType: 'space',
+    });
   }
 
   async authenticateBotToken(rawAuthHeader: string | undefined): Promise<AuthBot> {
@@ -161,6 +195,7 @@ export class BotsService {
     targetType: BotInstallTargetType;
     permissions: string | bigint | number;
     installedBy: string;
+    user_app_scopes?: string[];
   }): Promise<BotInstallDocument> {
     if (!ObjectId.isValid(params.botId)) {
       throw new NotFoundError('Bot not found', 'bot_not_found');
@@ -181,6 +216,9 @@ export class BotsService {
           targetType: params.targetType,
           permissions: serializedPerms,
           installedBy: params.installedBy,
+          ...(params.user_app_scopes !== undefined
+            ? { user_app_scopes: params.user_app_scopes }
+            : {}),
         },
         $setOnInsert: {
           botId: params.botId,
@@ -312,6 +350,10 @@ export class BotsService {
     description?: string;
     avatarUrl?: string | null;
     flags?: number;
+    user_app_scopes?: string[];
+    isPublic?: boolean;
+    featured?: boolean;
+    category?: string;
   }): Promise<SerializedBot> {
     await this.assertTeamAccess(params.botId, params.actorUserId);
     const $set: Partial<BotDocument> = { updatedAt: new Date() };
@@ -319,6 +361,10 @@ export class BotsService {
     if (params.description !== undefined) $set.description = params.description.trim();
     if (params.avatarUrl !== undefined) $set.avatarUrl = params.avatarUrl;
     if (params.flags !== undefined) $set.flags = params.flags;
+    if (params.user_app_scopes !== undefined) $set.user_app_scopes = params.user_app_scopes;
+    if (params.isPublic !== undefined) $set.isPublic = params.isPublic;
+    if (params.featured !== undefined) $set.featured = params.featured;
+    if (params.category !== undefined) $set.category = params.category.trim();
 
     const updated = await getBotsCollection(this.db()).findOneAndUpdate(
       { _id: new ObjectId(params.botId) },

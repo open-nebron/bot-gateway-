@@ -295,6 +295,7 @@ export class BotGatewayHub {
         v: 1,
         session_id: conn.sessionId,
         shard: [shard, totalShards],
+        locale: bot.locale ?? 'en-US',
         bot: {
           id: bot.botId,
           name: bot.name,
@@ -303,6 +304,7 @@ export class BotGatewayHub {
           flags: bot.flags,
           isVerified: bot.isVerified,
           isBot: true,
+          locale: bot.locale ?? 'en-US',
         },
         spaces,
         guilds: spaces,

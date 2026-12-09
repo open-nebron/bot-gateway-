@@ -5,11 +5,19 @@ import { hasPermission, PermissionBits } from '@nebron/permissions';
 import { getBotInstallsCollection, getDb } from '../../plugins/mongo.js';
 import { BotTokenBucketLimiter } from '../../plugins/rate-limit.js';
 import { BadRequestError, ForbiddenError, NotFoundError } from '../../utils/errors.js';
+import { recordBotAuditLog } from '../audit/logger.js';
 import { BotsService, defaultBotsService } from '../bots/service.js';
 import { defaultPlatformBridge, type PlatformBridge } from '../bridges/platform-bridge.js';
 import { GatewayIntentBits, hasIntent } from '../gateway/protocol.js';
 import { assertChannelPermission, assertSpacePermission } from '../permissions/guard.js';
 import { mintBotLiveKitToken } from '../voice/token.js';
+
+const attachmentInputSchema = z.object({
+  fileKey: z.string().min(1),
+  filename: z.string().min(1),
+  contentType: z.string().optional(),
+  size: z.number().optional(),
+});
 
 const sendMessageBodySchema = z.object({
   content: z.string().max(4000).optional().default(''),
@@ -17,6 +25,7 @@ const sendMessageBodySchema = z.object({
   panels: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
   embeds: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
   components: z.array(z.record(z.string(), z.unknown())).max(10).optional(),
+  attachments: z.array(attachmentInputSchema).max(10).optional(),
   message_reference: z.object({ message_id: z.string().min(1) }).optional(),
   replyToId: z.string().min(1).optional(),
 });
@@ -66,13 +75,15 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
         const body = sendMessageBodySchema.parse(request.body ?? {});
         const cards = body.cards ?? body.embeds;
         const panels = body.panels ?? body.components;
+        const attachments = body.attachments;
         if (
           !body.content.trim() &&
           !(cards && cards.length > 0) &&
-          !(panels && panels.length > 0)
+          !(panels && panels.length > 0) &&
+          !(attachments && attachments.length > 0)
         ) {
           throw new BadRequestError(
-            'Message must contain content, cards, or panels',
+            'Message must contain content, cards, panels, or attachments',
             'empty_message'
           );
         }
@@ -92,11 +103,20 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
           content: body.content,
           cards,
           panels,
+          ...(attachments && attachments.length > 0 ? { attachments } : {}),
           ...(replyToId ? { replyToId } : {}),
           botName: bot.name,
           botAvatarUrl: bot.avatarUrl,
         });
         await botsService.incrementStats(bot.botId, { messageCount: 1 });
+        await recordBotAuditLog({
+          db: resolveDb(),
+          botId: bot.botId,
+          actorId: bot.botId,
+          actionType: 'MESSAGE_CREATE',
+          targetId: id,
+          metadata: { messageId: (message as any).id ?? (message as any).messageId ?? null },
+        });
 
         return reply.status(201).send({ data: message });
       }
@@ -130,6 +150,14 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
           cards: body.cards ?? body.embeds,
           panels: body.panels ?? body.components,
         });
+        await recordBotAuditLog({
+          db: resolveDb(),
+          botId: bot.botId,
+          actorId: bot.botId,
+          actionType: 'MESSAGE_EDIT',
+          targetId: id,
+          metadata: { messageId: msgId },
+        });
 
         return { data: updated };
       }
@@ -157,6 +185,14 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
         });
 
         await bridge.deleteMessage(id, msgId);
+        await recordBotAuditLog({
+          db: resolveDb(),
+          botId: bot.botId,
+          actorId: bot.botId,
+          actionType: 'MESSAGE_DELETE',
+          targetId: id,
+          metadata: { messageId: msgId },
+        });
         return reply.status(204).send();
       }
     );
@@ -186,6 +222,14 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
         });
 
         const member = await bridge.addMemberRole(id, userId, roleId, bot.botId);
+        await recordBotAuditLog({
+          db: resolveDb(),
+          botId: bot.botId,
+          actorId: bot.botId,
+          actionType: 'ROLE_UPDATE',
+          targetId: userId,
+          metadata: { spaceId: id, roleId, operation: 'add' },
+        });
         return { member };
       }
     );
@@ -215,6 +259,14 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
         });
 
         const member = await bridge.removeMemberRole(id, userId, roleId, bot.botId);
+        await recordBotAuditLog({
+          db: resolveDb(),
+          botId: bot.botId,
+          actorId: bot.botId,
+          actionType: 'ROLE_UPDATE',
+          targetId: userId,
+          metadata: { spaceId: id, roleId, operation: 'remove' },
+        });
         return { member };
       }
     );
@@ -243,6 +295,14 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
         });
 
         await bridge.banMember(id, userId, bot.botId, body.reason ?? null);
+        await recordBotAuditLog({
+          db: resolveDb(),
+          botId: bot.botId,
+          actorId: bot.botId,
+          actionType: 'BAN_MEMBER',
+          targetId: userId,
+          metadata: { spaceId: id, reason: body.reason ?? null },
+        });
         return reply.status(200).send({ banned: true, userId });
       }
     );
@@ -268,6 +328,14 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
         });
 
         await bridge.unbanMember(id, userId, bot.botId);
+        await recordBotAuditLog({
+          db: resolveDb(),
+          botId: bot.botId,
+          actorId: bot.botId,
+          actionType: 'UNBAN_MEMBER',
+          targetId: userId,
+          metadata: { spaceId: id },
+        });
         return reply.status(204).send();
       }
     );
@@ -297,6 +365,14 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
         });
 
         await bridge.kickMember(id, userId, bot.botId, body.reason ?? query.reason ?? null);
+        await recordBotAuditLog({
+          db: resolveDb(),
+          botId: bot.botId,
+          actorId: bot.botId,
+          actionType: 'KICK_MEMBER',
+          targetId: userId,
+          metadata: { spaceId: id, reason: body.reason ?? query.reason ?? null },
+        });
         return reply.status(204).send();
       }
     );
@@ -334,6 +410,18 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
           body.communication_disabled_until,
           body.reason ?? null
         );
+        await recordBotAuditLog({
+          db: resolveDb(),
+          botId: bot.botId,
+          actorId: bot.botId,
+          actionType: 'TIMEOUT_MEMBER',
+          targetId: userId,
+          metadata: {
+            spaceId: id,
+            until: body.communication_disabled_until,
+            reason: body.reason ?? null,
+          },
+        });
         return { member };
       }
     );
@@ -390,6 +478,14 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
         });
 
         await bridge.addBotReaction(id, msgId, decodeURIComponent(emoji), bot.botId);
+        await recordBotAuditLog({
+          db: resolveDb(),
+          botId: bot.botId,
+          actorId: bot.botId,
+          actionType: 'REACTION_ADD',
+          targetId: id,
+          metadata: { messageId: msgId, emoji: decodeURIComponent(emoji) },
+        });
         return reply.status(204).send();
       }
     );
@@ -420,6 +516,14 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
         });
 
         await bridge.removeBotReaction(id, msgId, decodeURIComponent(emoji), bot.botId);
+        await recordBotAuditLog({
+          db: resolveDb(),
+          botId: bot.botId,
+          actorId: bot.botId,
+          actionType: 'REACTION_REMOVE',
+          targetId: id,
+          metadata: { messageId: msgId, emoji: decodeURIComponent(emoji) },
+        });
         return reply.status(204).send();
       }
     );
@@ -528,6 +632,14 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
         });
 
         await botsService.incrementStats(bot.botId, { messageCount: 1 });
+        await recordBotAuditLog({
+          db,
+          botId: bot.botId,
+          actorId: bot.botId,
+          actionType: 'MESSAGE_CREATE',
+          targetId: dmResult.conversationId,
+          metadata: { recipientId: userId, isDm: true },
+        });
         return reply.status(201).send({
           data: dmResult.message,
           conversationId: dmResult.conversationId,
@@ -567,7 +679,115 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
           name: body.name,
           autoArchive: body.autoArchive,
         });
+        await recordBotAuditLog({
+          db: resolveDb(),
+          botId: bot.botId,
+          actorId: bot.botId,
+          actionType: 'THREAD_CREATE',
+          targetId: id,
+          metadata: { messageId: msgId, threadName: body.name },
+        });
         return reply.status(201).send({ thread });
+      }
+    );
+
+    app.patch(
+      '/threads/:id',
+      {
+        schema: {
+          description: 'Archive, unarchive, lock, or unlock a thread (requires MANAGE_MESSAGES)',
+          tags: ['REST'],
+          security: [{ botToken: [] }],
+        },
+      },
+      async (request) => {
+        const { id } = request.params as { id: string };
+        const body = z
+          .object({
+            archived: z.boolean().optional(),
+            locked: z.boolean().optional(),
+          })
+          .parse(request.body ?? {});
+        if (body.archived === undefined && body.locked === undefined) {
+          throw new BadRequestError(
+            'Provide archived or locked boolean field to update thread',
+            'invalid_thread_patch'
+          );
+        }
+
+        const bot = request.bot!;
+        await assertChannelPermission({
+          db: resolveDb(),
+          bridge,
+          botId: bot.botId,
+          channelId: id,
+          requiredBit: PermissionBits.MANAGE_MESSAGES,
+        });
+
+        const thread = bridge.updateBotThread
+          ? await bridge.updateBotThread(id, {
+              senderId: bot.botId,
+              archived: body.archived,
+              locked: body.locked,
+            })
+          : { threadConversationId: id, archived: Boolean(body.archived), locked: Boolean(body.locked) };
+
+        await recordBotAuditLog({
+          db: resolveDb(),
+          botId: bot.botId,
+          actorId: bot.botId,
+          actionType: 'THREAD_UPDATE',
+          targetId: id,
+          metadata: {
+            archived: body.archived ?? null,
+            locked: body.locked ?? null,
+          },
+        });
+
+        return { thread };
+      }
+    );
+
+    app.post(
+      '/upload',
+      {
+        schema: {
+          description: 'Request a presigned R2/S3 upload URL and fileKey for a bot attachment',
+          tags: ['Files'],
+          security: [{ botToken: [] }],
+        },
+      },
+      async (request, reply) => {
+        const body = z
+          .object({
+            filename: z.string().trim().min(1).max(160),
+            contentType: z.string().trim().min(1).max(120).optional().default('application/octet-stream'),
+            maxBytes: z.coerce.number().int().min(1).max(50 * 1024 * 1024).optional(),
+          })
+          .parse(request.body ?? {});
+
+        const bot = request.bot!;
+        if (!bridge.createBotUploadSlot) {
+          throw new NotFoundError('Upload bridge not configured', 'upload_unavailable');
+        }
+
+        const slot = await bridge.createBotUploadSlot({
+          botId: bot.botId,
+          filename: body.filename,
+          contentType: body.contentType,
+          maxBytes: body.maxBytes,
+        });
+
+        await recordBotAuditLog({
+          db: resolveDb(),
+          botId: bot.botId,
+          actorId: bot.botId,
+          actionType: 'BOT_UPLOAD',
+          targetId: slot.fileKey,
+          metadata: { filename: slot.filename, contentType: body.contentType },
+        });
+
+        return reply.status(201).send(slot);
       }
     );
 
@@ -605,6 +825,15 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
           botName: bot.name,
           channelId: id,
           canSpeak,
+        });
+
+        await recordBotAuditLog({
+          db: resolveDb(),
+          botId: bot.botId,
+          actorId: bot.botId,
+          actionType: 'VOICE_JOIN',
+          targetId: id,
+          metadata: { roomName: lk.roomName, canSpeak },
         });
 
         return {

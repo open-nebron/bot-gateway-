@@ -193,6 +193,16 @@ describe('STAGE BOTS-7: Comprehensive Bot Platform E2E Test Suite', () => {
         encryptionEnabled: false,
         installed: true,
       }),
+      mintUserAppAccessToken: async () => 'stub_user_app_jwt',
+      createUserAppPost: async (p) => ({ id: 'post_1', ...p }),
+      createUserAppComment: async (p) => ({ id: 'comment_1', ...p }),
+      getUserUnreadNotifications: async () => ({
+        notifications: [],
+        unreadCount: 0,
+        hasMore: false,
+        nextCursor: null,
+      }),
+      sendUserAppMessage: async (id, p) => ({ id: 'msg_ua_1', conversationId: id, ...p }),
     };
 
     const gatewayHub = new BotGatewayHub({

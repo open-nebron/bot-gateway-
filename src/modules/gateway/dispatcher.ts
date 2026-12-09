@@ -242,6 +242,7 @@ export class BotEventDispatcher {
             roles: Array.isArray(payload.roles) ? payload.roles : null,
             nickname: payload.nickname !== undefined ? payload.nickname : null,
             timeoutUntil: payload.timeoutUntil !== undefined ? payload.timeoutUntil : null,
+            locale: typeof payload.locale === 'string' && payload.locale ? payload.locale : 'en-US',
             actorId: payload.by ?? null,
             at: payload.at ?? new Date().toISOString(),
           },
@@ -448,6 +449,37 @@ export class BotEventDispatcher {
             ...newState,
             oldState,
             newState,
+          },
+        });
+        break;
+      }
+
+      case 'chat.thread.created':
+      case 'chat.thread.updated': {
+        const spaceId = typeof payload.spaceId === 'string' && payload.spaceId ? payload.spaceId : '';
+        const threadId = typeof payload.threadId === 'string' ? payload.threadId : '';
+        if (!spaceId || !threadId) return 0;
+
+        const gatewayEvent: GatewayEventName =
+          eventType === 'chat.thread.created' ? 'THREAD_CREATE' : 'THREAD_UPDATE';
+        dispatched += await this.dispatchToSpaceBots({
+          spaceId,
+          anyOfIntents: GatewayIntentBits.GUILDS,
+          event: gatewayEvent,
+          data: {
+            id: threadId,
+            threadId,
+            parentConversationId: payload.parentConversationId ?? null,
+            parentMessageId: payload.parentMessageId ?? null,
+            spaceId,
+            guildId: spaceId,
+            channelId: payload.channelId ?? null,
+            title: payload.title ?? null,
+            archived: Boolean(payload.archived),
+            archivedAt: payload.archivedAt ?? null,
+            locked: Boolean(payload.locked),
+            actorId: payload.actorId ?? payload.createdBy ?? null,
+            at: payload.at ?? new Date().toISOString(),
           },
         });
         break;

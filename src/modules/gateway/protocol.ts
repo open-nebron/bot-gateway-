@@ -21,6 +21,10 @@ export const GatewayIntentBits = {
   GUILD_VOICE_STATES: 1 << 8, // 256
 } as const;
 
+export const BotFlags = {
+  VERIFIED: 1 << 9, // 512
+} as const;
+
 export type GatewayEventName =
   | 'READY'
   | 'MESSAGE_CREATE'
@@ -36,6 +40,8 @@ export type GatewayEventName =
   | 'VOICE_STATE_UPDATE'
   | 'CHANNEL_CREATE'
   | 'CHANNEL_DELETE'
+  | 'THREAD_CREATE'
+  | 'THREAD_UPDATE'
   | 'INTERACTION_CREATE'
   | 'ACTION_TRIGGERED';
 

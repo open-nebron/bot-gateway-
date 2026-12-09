@@ -2,9 +2,10 @@ import type { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import { env } from '../../config/env.js';
 import { authenticateJwt } from '../../plugins/jwt.js';
+import { ForbiddenError } from '../../utils/errors.js';
 import { defaultPlatformBridge, type PlatformBridge } from '../bridges/platform-bridge.js';
 import type { BotGatewayHub } from '../gateway/hub.js';
-import { GatewayIntentBits, GatewayOpcode } from '../gateway/protocol.js';
+import { BotFlags, GatewayIntentBits, GatewayOpcode } from '../gateway/protocol.js';
 import { BotsService, defaultBotsService } from './service.js';
 
 const createBotBodySchema = z.object({
@@ -12,12 +13,17 @@ const createBotBodySchema = z.object({
   description: z.string().trim().max(400).optional(),
   avatarUrl: z.string().url().nullable().optional(),
   flags: z.coerce.number().int().min(0).default(0),
+  user_app_scopes: z.array(z.string().trim().min(1)).max(20).optional(),
+  isPublic: z.boolean().optional(),
+  featured: z.boolean().optional(),
+  category: z.string().trim().min(1).max(40).optional(),
 });
 
 const installBotBodySchema = z.object({
   targetId: z.string().min(1),
   targetType: z.enum(['space', 'user']).default('space'),
   permissions: z.union([z.string(), z.number().int().nonnegative()]).default('0'),
+  user_app_scopes: z.array(z.string().trim().min(1)).max(20).optional(),
 });
 
 const commandOptionSchema = z.object({
@@ -45,6 +51,10 @@ const updateBotBodySchema = z.object({
   description: z.string().trim().max(400).optional(),
   avatarUrl: z.string().url().nullable().optional(),
   flags: z.coerce.number().int().min(0).optional(),
+  user_app_scopes: z.array(z.string().trim().min(1)).max(20).optional(),
+  isPublic: z.boolean().optional(),
+  featured: z.boolean().optional(),
+  category: z.string().trim().min(1).max(40).optional(),
 });
 
 const teamMemberBodySchema = z.object({
@@ -194,6 +204,10 @@ export function createBotsRoutes(
             description: body.description,
             avatarUrl: body.avatarUrl,
             flags: body.flags,
+            user_app_scopes: body.user_app_scopes,
+            isPublic: body.isPublic,
+            featured: body.featured,
+            category: body.category,
           });
           return reply.status(201).send(created);
         }
@@ -230,6 +244,22 @@ export function createBotsRoutes(
 
           let spaceEncryptionEnabled = false;
           if (body.targetType === 'space') {
+            const verified =
+              Boolean(botProfile.isVerified) ||
+              (botProfile.flags & BotFlags.VERIFIED) === BotFlags.VERIFIED;
+            if (!verified) {
+              const alreadyInstalled = await service.hasSpaceInstall(id, body.targetId);
+              if (!alreadyInstalled) {
+                const spaceCount = await service.countSpaceInstalls(id);
+                if (spaceCount >= 100) {
+                  throw new ForbiddenError(
+                    'Unverified bots cannot be installed in more than 100 Spaces',
+                    'verification_required'
+                  );
+                }
+              }
+            }
+
             const spRes = await bridge.installBotInSpace({
               spaceId: body.targetId,
               botId: id,
@@ -247,6 +277,7 @@ export function createBotsRoutes(
             targetType: body.targetType,
             permissions: body.permissions,
             installedBy: request.user!.userId,
+            user_app_scopes: body.user_app_scopes,
           });
           return reply.status(201).send({ install, spaceEncryptionEnabled });
         }
