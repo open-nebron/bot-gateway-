@@ -528,6 +528,8 @@ export class BotGatewayHub {
         token: lk.token,
         can_speak: canSpeak,
         canSpeak,
+        can_publish: canSpeak,
+        can_subscribe: !params.selfDeaf,
         self_mute: params.selfMute,
         self_deaf: params.selfDeaf,
         sampleRate: 48000,
