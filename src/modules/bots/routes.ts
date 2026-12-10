@@ -26,18 +26,42 @@ const installBotBodySchema = z.object({
   user_app_scopes: z.array(z.string().trim().min(1)).max(20).optional(),
 });
 
+const commandOptionChoiceSchema = z.object({
+  name: z.string().trim().min(1).max(100),
+  value: z.union([z.string().max(100), z.number()]),
+});
+
 const commandOptionSchema = z.object({
   name: z.string().trim().min(1).max(32),
   description: z.string().trim().min(1).max(100),
-  type: z.enum(['string', 'integer', 'boolean', 'user', 'channel']),
+  type: z
+    .enum([
+      'USER',
+      'CHANNEL',
+      'ROLE',
+      'STRING',
+      'INTEGER',
+      'NUMBER',
+      'BOOLEAN',
+      'user',
+      'channel',
+      'role',
+      'string',
+      'integer',
+      'number',
+      'boolean',
+    ])
+    .transform((v) => v.toUpperCase() as 'USER' | 'CHANNEL' | 'ROLE' | 'STRING' | 'INTEGER' | 'NUMBER' | 'BOOLEAN'),
   required: z.boolean().optional().default(false),
+  autocomplete: z.boolean().optional().default(false),
+  choices: z.array(commandOptionChoiceSchema).max(25).optional(),
 });
 
 const upsertCommandSchema = z.object({
   name: z.string().trim().min(1).max(32),
   description: z.string().trim().min(1).max(100),
   type: z.enum(['slash', 'message_context', 'user_context']).optional().default('slash'),
-  options: z.array(commandOptionSchema).max(5).optional().default([]),
+  options: z.array(commandOptionSchema).max(25).optional().default([]),
   defaultMemberPermissions: z.union([z.string(), z.number().int().nonnegative()]).optional().default('0'),
 });
 

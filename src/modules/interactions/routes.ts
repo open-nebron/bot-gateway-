@@ -44,8 +44,23 @@ export interface StoredInteraction {
     | 'button'
     | 'select'
     | 'command'
+    | 'command_execute'
+    | 'COMMAND_EXECUTE'
     | 'modal_submit';
   expiresAt: number;
+}
+
+export interface AutocompleteChoice {
+  name: string;
+  value: string | number;
+}
+
+interface PendingAutocomplete {
+  tokenHash: string;
+  botId: string;
+  expiresAt: number;
+  resolve: (choices: AutocompleteChoice[]) => void;
+  timer: NodeJS.Timeout;
 }
 
 const createInteractionBodySchema = z.object({
@@ -62,13 +77,15 @@ const createInteractionBodySchema = z.object({
       'button',
       'select',
       'command',
+      'command_execute',
+      'COMMAND_EXECUTE',
       'modal_submit',
     ]),
     z.literal(2),
     z.literal(3),
     z.literal(5),
-  ]),
-  botId: z.string().min(1),
+  ]).optional().default('COMMAND_EXECUTE'),
+  botId: z.string().min(1).optional(),
   conversationId: z.string().min(1),
   spaceId: z.string().nullable().optional(),
   messageId: z.string().optional(),
@@ -77,11 +94,33 @@ const createInteractionBodySchema = z.object({
   id: z.string().max(128).optional(),
   customId: z.string().max(128).optional(),
   values: z.array(z.string().max(200)).max(25).optional(),
+  commandId: z.string().max(64).optional(),
   triggerName: z.string().max(64).optional(),
   commandName: z.string().max(64).optional(),
   options: z.record(z.string(), z.unknown()).optional(),
   fields: z.record(z.string(), z.unknown()).optional(),
   parentInteractionId: z.string().optional(),
+});
+
+const autocompleteRequestBodySchema = z.object({
+  botId: z.string().min(1),
+  conversationId: z.string().min(1),
+  commandId: z.string().max(64).optional(),
+  commandName: z.string().min(1).max(64),
+  focusedOption: z.string().min(1).max(32),
+  focusedValue: z.string().max(200).optional().default(''),
+  options: z.record(z.string(), z.unknown()).optional(),
+});
+
+const autocompleteCallbackBodySchema = z.object({
+  choices: z
+    .array(
+      z.object({
+        name: z.string().min(1).max(100),
+        value: z.union([z.string().max(100), z.number()]),
+      })
+    )
+    .max(25),
 });
 
 const interactionCallbackDataSchema = z.object({
@@ -115,6 +154,8 @@ function normalizeInteractionType(
     | 'button'
     | 'select'
     | 'command'
+    | 'command_execute'
+    | 'COMMAND_EXECUTE'
     | 'modal_submit'
     | 2
     | 3
@@ -139,6 +180,33 @@ export function createInteractionsRoutes(deps: InteractionRouteDeps): FastifyPlu
   const bridge = deps.bridge ?? defaultPlatformBridge;
   const resolveDb = () => deps.db ?? getDb();
   const pendingInteractions = new Map<string, StoredInteraction>();
+  const pendingAutocompletes = new Map<string, PendingAutocomplete>();
+
+  const coerceCommandOptions = (
+    rawOptions: Record<string, unknown>,
+    schemaOptions: Array<{ name: string; type: string }>
+  ): Record<string, unknown> => {
+    const out: Record<string, unknown> = { ...rawOptions };
+    const byName = new Map(schemaOptions.map((o) => [o.name, o.type.toUpperCase()]));
+    for (const [k, v] of Object.entries(rawOptions)) {
+      const optType = byName.get(k);
+      if (!optType || v === undefined || v === null) continue;
+      if (optType === 'INTEGER') {
+        const n = typeof v === 'number' ? Math.trunc(v) : Number.parseInt(String(v), 10);
+        if (!Number.isNaN(n)) out[k] = n;
+      } else if (optType === 'NUMBER') {
+        const n = typeof v === 'number' ? v : Number(String(v));
+        if (!Number.isNaN(n)) out[k] = n;
+      } else if (optType === 'BOOLEAN') {
+        if (typeof v === 'boolean') out[k] = v;
+        else out[k] = String(v).toLowerCase() === 'true' || String(v) === '1';
+      } else if (optType === 'USER' || optType === 'CHANNEL' || optType === 'ROLE') {
+        const s = String(v).trim();
+        out[k] = s.replace(/^[@#]/, '');
+      }
+    }
+    return out;
+  };
 
   function pruneExpired(): void {
     const now = Date.now();
@@ -223,10 +291,15 @@ export function createInteractionsRoutes(deps: InteractionRouteDeps): FastifyPlu
       const userId = request.user!.userId;
       const db = resolveDb();
 
-      if (!ObjectId.isValid(body.botId)) {
+      let cmdDoc: any = null;
+      if (body.commandId && ObjectId.isValid(body.commandId)) {
+        cmdDoc = await getBotCommandsCollection(db).findOne({ _id: new ObjectId(body.commandId) });
+      }
+      const resolvedBotId = body.botId || cmdDoc?.botId || '';
+      if (!resolvedBotId || !ObjectId.isValid(resolvedBotId)) {
         throw new NotFoundError('Bot not found', 'bot_not_found');
       }
-      const botDoc = await getBotsCollection(db).findOne({ _id: new ObjectId(body.botId) });
+      const botDoc = await getBotsCollection(db).findOne({ _id: new ObjectId(resolvedBotId) });
       if (!botDoc) {
         throw new NotFoundError('Bot not found', 'bot_not_found');
       }
@@ -247,14 +320,14 @@ export function createInteractionsRoutes(deps: InteractionRouteDeps): FastifyPlu
       let install = null;
       if (conv.spaceId && (conv.kind === 'channel' || conv.kind === 'thread')) {
         install = await installs.findOne({
-          botId: body.botId,
+          botId: resolvedBotId,
           targetId: conv.spaceId,
           targetType: 'space',
         });
       } else {
         const candidates = Array.from(new Set([...(conv.memberIds ?? []), body.conversationId, userId]));
         install = await installs.findOne({
-          botId: body.botId,
+          botId: resolvedBotId,
           targetId: { $in: candidates },
           targetType: 'user',
         });
@@ -271,7 +344,7 @@ export function createInteractionsRoutes(deps: InteractionRouteDeps): FastifyPlu
       const stored: StoredInteraction = {
         interactionId,
         tokenHash: sha256Hex(token),
-        botId: body.botId,
+        botId: resolvedBotId,
         botName: botDoc.name,
         botAvatarUrl: botDoc.avatarUrl ?? null,
         userId,
@@ -283,14 +356,26 @@ export function createInteractionsRoutes(deps: InteractionRouteDeps): FastifyPlu
       pendingInteractions.set(interactionId, stored);
 
       const targetId = body.id ?? body.customId ?? null;
-      const triggerName = body.triggerName ?? body.commandName ?? null;
+      const triggerName = body.triggerName ?? body.commandName ?? cmdDoc?.name ?? null;
       const targetMessageId = body.targetMessageId ?? body.messageId ?? null;
       const targetUserId = body.targetUserId ?? null;
+
+      if (!cmdDoc && triggerName) {
+        cmdDoc = await getBotCommandsCollection(db).findOne({
+          botId: resolvedBotId,
+          name: triggerName.trim().toLowerCase(),
+        });
+      }
+      const resolvedOptions = coerceCommandOptions(body.options ?? {}, cmdDoc?.options ?? []);
+      const isCommandExecute =
+        body.type === 'COMMAND_EXECUTE' ||
+        body.type === 'command_execute' ||
+        Boolean(body.commandId);
 
       await deps.eventDispatcher.handlePlatformEvent('bot.interaction.created', {
         interactionId,
         token,
-        botId: body.botId,
+        botId: resolvedBotId,
         spaceId: stored.spaceId,
         channelId: body.conversationId,
         conversationId: body.conversationId,
@@ -298,16 +383,18 @@ export function createInteractionsRoutes(deps: InteractionRouteDeps): FastifyPlu
         targetMessageId,
         targetUserId,
         userId,
-        type: normalizedType,
+        type: isCommandExecute ? 'COMMAND_EXECUTE' : normalizedType,
+        isCommandExecute,
         data: {
           id: targetId,
           customId: targetId,
           values: body.values ?? [],
+          commandId: body.commandId ?? (cmdDoc?._id ? cmdDoc._id.toString() : null),
           triggerName,
           commandName: triggerName,
           targetMessageId,
           targetUserId,
-          options: body.options ?? {},
+          options: resolvedOptions,
           fields: body.fields ?? {},
           parentInteractionId: body.parentInteractionId ?? null,
         },
@@ -456,6 +543,127 @@ export function createInteractionsRoutes(deps: InteractionRouteDeps): FastifyPlu
         const body = interactionCallbackBodySchema.parse(request.body ?? {});
         const result = await processInteractionReply({ ctx, body });
         return reply.status(result.statusCode).send(result.payload);
+      }
+    );
+
+    app.post(
+      '/interactions/autocomplete',
+      {
+        preHandler: authenticateJwt,
+        schema: {
+          description: 'Request dynamic autocomplete choices from a bot for a slash command option',
+          tags: ['Interactions'],
+          security: [{ bearerAuth: [] }],
+        },
+      },
+      async (request) => {
+        const body = autocompleteRequestBodySchema.parse(request.body ?? {});
+        const userId = request.user!.userId;
+        const db = resolveDb();
+
+        if (!ObjectId.isValid(body.botId)) {
+          throw new NotFoundError('Bot not found', 'bot_not_found');
+        }
+        const botDoc = await getBotsCollection(db).findOne({ _id: new ObjectId(body.botId) });
+        if (!botDoc) {
+          throw new NotFoundError('Bot not found', 'bot_not_found');
+        }
+
+        const conv = await bridge.getConversationMeta(body.conversationId);
+        if (!conv) {
+          throw new NotFoundError('Channel not found', 'channel_not_found');
+        }
+        if (conv.encryptionLocked) {
+          throw new ForbiddenError(
+            'Bots cannot process autocomplete inside E2E encrypted channels',
+            'channel_encrypted'
+          );
+        }
+
+        const autocompleteId = `ac_${crypto.randomBytes(10).toString('hex')}`;
+        const token = `nb_ac_${crypto.randomBytes(20).toString('hex')}`;
+
+        const choices = await new Promise<AutocompleteChoice[]>((resolve) => {
+          const timer = setTimeout(() => {
+            pendingAutocompletes.delete(autocompleteId);
+            resolve([]);
+          }, 3000);
+          timer.unref();
+
+          pendingAutocompletes.set(autocompleteId, {
+            tokenHash: sha256Hex(token),
+            botId: body.botId,
+            expiresAt: Date.now() + 10_000,
+            resolve,
+            timer,
+          });
+
+          void deps.eventDispatcher
+            .handlePlatformEvent('bot.autocomplete.requested', {
+              interactionId: autocompleteId,
+              token,
+              botId: body.botId,
+              spaceId: conv.spaceId ?? null,
+              channelId: body.conversationId,
+              conversationId: body.conversationId,
+              userId,
+              type: 'AUTOCOMPLETE_REQUEST',
+              data: {
+                commandId: body.commandId ?? null,
+                commandName: body.commandName,
+                focused: {
+                  name: body.focusedOption,
+                  value: body.focusedValue,
+                },
+                options: body.options ?? {},
+              },
+            })
+            .then((dispatched) => {
+              if (dispatched === 0) {
+                const entry = pendingAutocompletes.get(autocompleteId);
+                if (entry) {
+                  clearTimeout(entry.timer);
+                  pendingAutocompletes.delete(autocompleteId);
+                  resolve([]);
+                }
+              }
+            })
+            .catch(() => {
+              const entry = pendingAutocompletes.get(autocompleteId);
+              if (entry) {
+                clearTimeout(entry.timer);
+                pendingAutocompletes.delete(autocompleteId);
+                resolve([]);
+              }
+            });
+        });
+
+        return { choices };
+      }
+    );
+
+    app.post(
+      '/interactions/:id/:token/autocomplete',
+      {
+        schema: {
+          description: 'Respond to an AUTOCOMPLETE_REQUEST with up to 25 suggested choices',
+          tags: ['Interactions'],
+        },
+      },
+      async (request) => {
+        const { id, token } = request.params as { id: string; token: string };
+        const entry = pendingAutocompletes.get(id);
+        if (!entry) {
+          throw new NotFoundError('Autocomplete request expired or not found', 'autocomplete_not_found');
+        }
+        if (!timingSafeEqualHex(entry.tokenHash, sha256Hex(token))) {
+          throw new UnauthorizedError('Invalid autocomplete token');
+        }
+        const body = autocompleteCallbackBodySchema.parse(request.body ?? {});
+        clearTimeout(entry.timer);
+        pendingAutocompletes.delete(id);
+        entry.resolve(body.choices);
+        return { ok: true, count: body.choices.length };
       }
     );
   };

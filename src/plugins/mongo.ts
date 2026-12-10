@@ -39,11 +39,34 @@ export interface BotInstallDocument {
   createdAt: Date;
 }
 
+export type BotCommandOptionType =
+  | 'USER'
+  | 'CHANNEL'
+  | 'ROLE'
+  | 'STRING'
+  | 'INTEGER'
+  | 'NUMBER'
+  | 'BOOLEAN'
+  | 'user'
+  | 'channel'
+  | 'role'
+  | 'string'
+  | 'integer'
+  | 'number'
+  | 'boolean';
+
+export interface BotCommandOptionChoice {
+  name: string;
+  value: string | number;
+}
+
 export interface BotCommandOption {
   name: string;
   description: string;
-  type: 'string' | 'integer' | 'boolean' | 'user' | 'channel';
+  type: BotCommandOptionType;
   required?: boolean;
+  autocomplete?: boolean;
+  choices?: BotCommandOptionChoice[];
 }
 
 export type BotCommandType = 'slash' | 'message_context' | 'user_context';

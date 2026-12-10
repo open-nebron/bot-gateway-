@@ -500,10 +500,35 @@ export class BotEventDispatcher {
           actionType === 'context_message' ||
           actionType === 'context_user' ||
           actionType === 'message_context' ||
-          actionType === 'user_context';
+          actionType === 'user_context' ||
+          actionType === 'COMMAND_EXECUTE' ||
+          Boolean(payload.isCommandExecute);
         const outcome = await this.hub.dispatchToBot({
           botId,
           event: isContextAction ? 'ACTION_TRIGGERED' : 'INTERACTION_CREATE',
+          spaceId,
+          data: payload,
+          botDoc: bot,
+        });
+        if (outcome === 'ws' || outcome === 'webhook') {
+          dispatched += 1;
+        }
+        break;
+      }
+
+      case 'bot.autocomplete.requested': {
+        const botId = typeof payload.botId === 'string' ? payload.botId : '';
+        if (!botId || !ObjectId.isValid(botId)) return 0;
+
+        const bot = await getBotsCollection(this.resolveDb()).findOne({
+          _id: new ObjectId(botId),
+        });
+        if (!bot) return 0;
+
+        const spaceId = typeof payload.spaceId === 'string' && payload.spaceId ? payload.spaceId : null;
+        const outcome = await this.hub.dispatchToBot({
+          botId,
+          event: 'AUTOCOMPLETE_REQUEST',
           spaceId,
           data: payload,
           botDoc: bot,

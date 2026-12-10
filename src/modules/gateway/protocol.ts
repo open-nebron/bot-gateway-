@@ -43,7 +43,8 @@ export type GatewayEventName =
   | 'THREAD_CREATE'
   | 'THREAD_UPDATE'
   | 'INTERACTION_CREATE'
-  | 'ACTION_TRIGGERED';
+  | 'ACTION_TRIGGERED'
+  | 'AUTOCOMPLETE_REQUEST';
 
 export interface GatewayFrame<T = unknown> {
   op: number;
