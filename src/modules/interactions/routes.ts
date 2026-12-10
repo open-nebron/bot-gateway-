@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { PermissionBits } from '@nebron/permissions';
 import type { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { ObjectId, type Db } from 'mongodb';
 import { z } from 'zod';
@@ -366,6 +367,30 @@ export function createInteractionsRoutes(deps: InteractionRouteDeps): FastifyPlu
           name: triggerName.trim().toLowerCase(),
         });
       }
+
+      // Enforce defaultMemberPermissions when executing a registered command in a Space
+      if (cmdDoc && conv.spaceId) {
+        let requiredPerm = 0n;
+        try {
+          requiredPerm = BigInt(cmdDoc.defaultMemberPermissions ?? '0');
+        } catch {
+          requiredPerm = 0n;
+        }
+        if (requiredPerm !== 0n && bridge.getSpaceMemberPermissions) {
+          const memberPerms = await bridge.getSpaceMemberPermissions(conv.spaceId, userId);
+          const isAdmin =
+            memberPerms.isOwner ||
+            (memberPerms.permissions & PermissionBits.ADMINISTRATOR) !== 0n;
+          if (!isAdmin && (memberPerms.permissions & requiredPerm) !== requiredPerm) {
+            throw new ForbiddenError(
+              'You do not have permission to execute this command',
+              'missing_command_permissions'
+            );
+          }
+        }
+      }
+
+      const userLocale = (await bridge.getUserLocale?.(userId)) ?? 'en-US';
       const resolvedOptions = coerceCommandOptions(body.options ?? {}, cmdDoc?.options ?? []);
       const isCommandExecute =
         body.type === 'COMMAND_EXECUTE' ||
@@ -383,6 +408,7 @@ export function createInteractionsRoutes(deps: InteractionRouteDeps): FastifyPlu
         targetMessageId,
         targetUserId,
         userId,
+        locale: userLocale,
         type: isCommandExecute ? 'COMMAND_EXECUTE' : normalizedType,
         isCommandExecute,
         data: {
@@ -488,6 +514,7 @@ export function createInteractionsRoutes(deps: InteractionRouteDeps): FastifyPlu
             name: c.name,
             description: c.description,
             type: c.type ?? 'slash',
+            defaultMemberPermissions: c.defaultMemberPermissions ?? '0',
             options: c.options ?? [],
           };
         });

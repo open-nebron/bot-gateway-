@@ -210,6 +210,13 @@ export class BotEventDispatcher {
         const userId = typeof payload.userId === 'string' ? payload.userId : '';
         if (!spaceId || !userId) return 0;
 
+        const memberLocale =
+          typeof payload.locale === 'string' && payload.locale
+            ? payload.locale
+            : gatewayEvent === 'GUILD_MEMBER_ADD'
+              ? (await this.bridge.getUserLocale?.(userId)) ?? 'en-US'
+              : 'en-US';
+
         dispatched += await this.dispatchToSpaceBots({
           spaceId,
           anyOfIntents: GatewayIntentBits.GUILD_MEMBERS,
@@ -218,6 +225,12 @@ export class BotEventDispatcher {
             guildId: spaceId,
             spaceId,
             userId,
+            locale: memberLocale,
+            member: {
+              userId,
+              spaceId,
+              locale: memberLocale,
+            },
             actorId: payload.addedBy ?? payload.removedBy ?? null,
             at: payload.at ?? new Date().toISOString(),
           },
@@ -231,6 +244,11 @@ export class BotEventDispatcher {
         const userId = typeof payload.userId === 'string' ? payload.userId : '';
         if (!spaceId || !userId) return 0;
 
+        const memberLocale =
+          typeof payload.locale === 'string' && payload.locale
+            ? payload.locale
+            : (await this.bridge.getUserLocale?.(userId)) ?? 'en-US';
+
         dispatched += await this.dispatchToSpaceBots({
           spaceId,
           anyOfIntents: GatewayIntentBits.GUILD_MEMBERS,
@@ -242,7 +260,15 @@ export class BotEventDispatcher {
             roles: Array.isArray(payload.roles) ? payload.roles : null,
             nickname: payload.nickname !== undefined ? payload.nickname : null,
             timeoutUntil: payload.timeoutUntil !== undefined ? payload.timeoutUntil : null,
-            locale: typeof payload.locale === 'string' && payload.locale ? payload.locale : 'en-US',
+            locale: memberLocale,
+            member: {
+              userId,
+              spaceId,
+              roles: Array.isArray(payload.roles) ? payload.roles : null,
+              nickname: payload.nickname !== undefined ? payload.nickname : null,
+              timeoutUntil: payload.timeoutUntil !== undefined ? payload.timeoutUntil : null,
+              locale: memberLocale,
+            },
             actorId: payload.by ?? null,
             at: payload.at ?? new Date().toISOString(),
           },

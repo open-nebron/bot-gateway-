@@ -158,6 +158,32 @@ export function createBotsRoutes(
     );
 
     app.get(
+      '/gateway/bot',
+      {
+        schema: {
+          description: 'Get recommended WebSocket gateway URL and shard count for this bot',
+          tags: ['Gateway'],
+          security: [{ botToken: [] }],
+        },
+      },
+      async (request) => {
+        const bot = await service.authenticateBotToken(request.headers.authorization);
+        const activeSpaces = await service.countSpaceInstalls(bot.botId);
+        const shards = Math.max(1, Math.min(16, activeSpaces));
+        return {
+          url: '/gateway',
+          shards,
+          activeSpaces,
+          sessionStartLimit: {
+            total: 1000,
+            remaining: 1000,
+            resetAfter: 86_400_000,
+          },
+        };
+      }
+    );
+
+    app.get(
       '/bots/presence',
       {
         schema: {

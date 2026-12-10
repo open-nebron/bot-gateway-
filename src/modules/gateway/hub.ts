@@ -270,18 +270,28 @@ export class BotGatewayHub {
     });
 
     // Send READY (op 0) with bot metadata & sharded installed spaces
-    let spaces: Array<{ id: string; permissions: string; installedBy: string }> = [];
+    let spaces: Array<{ id: string; permissions: string; installedBy: string; locale: string }> = [];
     try {
       const installs = await getBotInstallsCollection(this.resolveDb())
         .find({ botId: bot.botId, targetType: 'space' })
         .toArray();
-      spaces = installs
-        .filter((inst) => computeShardId(inst.targetId, totalShards) === shard)
-        .map((inst) => ({
-          id: inst.targetId,
-          permissions: inst.permissions,
-          installedBy: inst.installedBy,
-        }));
+      const sharded = installs.filter(
+        (inst) => computeShardId(inst.targetId, totalShards) === shard
+      );
+      spaces = await Promise.all(
+        sharded.map(async (inst) => {
+          const spaceLocale =
+            (await this.bridge.getUserLocale?.(inst.installedBy).catch(() => null)) ||
+            bot.locale ||
+            'en-US';
+          return {
+            id: inst.targetId,
+            permissions: inst.permissions,
+            installedBy: inst.installedBy,
+            locale: spaceLocale,
+          };
+        })
+      );
     } catch {
       spaces = [];
     }

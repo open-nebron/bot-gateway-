@@ -76,6 +76,11 @@ export interface PlatformBridge {
   checkUserSharesSpace(userId: string, spaceIds: string[]): Promise<boolean>;
   getUserDmPolicy(userId: string): Promise<'everyone' | 'known' | 'nobody'>;
   getUserProfile(userId: string): Promise<Record<string, unknown> | null>;
+  getUserLocale?(userId: string): Promise<string>;
+  getSpaceMemberPermissions?(
+    spaceId: string,
+    userId: string
+  ): Promise<{ isMember: boolean; isOwner: boolean; permissions: bigint }>;
   createBotThread(
     conversationId: string,
     messageId: string,
@@ -440,7 +445,55 @@ export class HttpPlatformBridge implements PlatformBridge {
       avatarUrl: (json.avatarUrl as string | undefined) ?? null,
       verified: Boolean(json.verified),
       isBot: false,
+      locale:
+        (typeof json.locale === 'string' && json.locale) ||
+        (typeof json.language === 'string' && json.language) ||
+        'en-US',
       messageRequestPolicy: (json.messageRequestPolicy as string | undefined) ?? 'known',
+    };
+  }
+
+  async getUserLocale(userId: string): Promise<string> {
+    const profile = await this.getUserProfile(userId);
+    const loc = profile?.locale;
+    return typeof loc === 'string' && loc.trim() ? loc.trim() : 'en-US';
+  }
+
+  async getSpaceMemberPermissions(
+    spaceId: string,
+    userId: string
+  ): Promise<{ isMember: boolean; isOwner: boolean; permissions: bigint }> {
+    let res: Response;
+    try {
+      res = await fetch(
+        `${this.spacesUrl}/spaces/${encodeURIComponent(spaceId)}/permissions/${encodeURIComponent(userId)}`,
+        {
+          method: 'GET',
+          headers: { 'x-internal-token': this.internalToken },
+          signal: AbortSignal.timeout(3000),
+        }
+      );
+    } catch {
+      return { isMember: false, isOwner: false, permissions: 0n };
+    }
+    if (!res.ok) {
+      return { isMember: false, isOwner: false, permissions: 0n };
+    }
+    const json = (await res.json()) as {
+      isMember?: boolean;
+      isOwner?: boolean;
+      permissions?: string | number;
+    };
+    let permissions = 0n;
+    try {
+      permissions = BigInt(json.permissions ?? '0');
+    } catch {
+      permissions = 0n;
+    }
+    return {
+      isMember: Boolean(json.isMember),
+      isOwner: Boolean(json.isOwner),
+      permissions,
     };
   }
 
