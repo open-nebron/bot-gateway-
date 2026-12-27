@@ -223,6 +223,44 @@ export class HttpPlatformBridge implements PlatformBridge {
   }
 
   async getConversationMeta(conversationId: string): Promise<ConversationMeta | null> {
+    // Space channels (including voice channels) use 24-hex MongoDB ObjectIds, while
+    // chat-service conversations use ScyllaDB UUIDs. Calling chat-service first with
+    // an ObjectId fails with 500 ("Invalid string representation of Uuid"), bypassing
+    // the fallback below. Resolve ObjectIds from spaces-service first.
+    if (/^[0-9a-fA-F]{24}$/.test(conversationId)) {
+      try {
+        const spRes = await fetch(
+          `${this.spacesUrl}/internal/channels/${encodeURIComponent(conversationId)}`,
+          {
+            headers: { 'x-internal-token': this.internalToken },
+            signal: AbortSignal.timeout(3000),
+          }
+        );
+        if (spRes.ok) {
+          const meta = (await spRes.json()) as {
+            id: string;
+            spaceId: string;
+            kind: string;
+            conversationId?: string | null;
+          };
+          return {
+            id: meta.conversationId ?? meta.id,
+            kind: 'channel',
+            name: meta.kind,
+            spaceId: meta.spaceId,
+            channelId: meta.id,
+            memberIds: [],
+            encryptionLocked: false,
+          };
+        }
+        if (spRes.status === 404) {
+          return null;
+        }
+      } catch {
+        // Fall through to chat-service lookup
+      }
+    }
+
     let res: Response;
     try {
       res = await fetch(
@@ -236,39 +274,7 @@ export class HttpPlatformBridge implements PlatformBridge {
       throw new ServiceUnavailableError('Chat service unavailable');
     }
 
-    if (res.status === 404 || res.status === 400) {
-      if (/^[0-9a-fA-F]{24}$/.test(conversationId)) {
-        try {
-          const spRes = await fetch(
-            `${this.spacesUrl}/internal/channels/${encodeURIComponent(conversationId)}`,
-            {
-              headers: { 'x-internal-token': this.internalToken },
-              signal: AbortSignal.timeout(3000),
-            }
-          );
-          if (spRes.ok) {
-            const meta = (await spRes.json()) as {
-              id: string;
-              spaceId: string;
-              kind: string;
-              conversationId?: string | null;
-            };
-            return {
-              id: meta.conversationId ?? meta.id,
-              kind: 'channel',
-              name: meta.kind,
-              spaceId: meta.spaceId,
-              channelId: meta.id,
-              memberIds: [],
-              encryptionLocked: false,
-            };
-          }
-        } catch {
-          // Fall through to null/not found
-        }
-      }
-      if (res.status === 404) return null;
-    }
+    if (res.status === 404) return null;
     if (!res.ok) {
       await parseErrorAndThrow(res, `Failed loading conversation ${conversationId}`);
     }
