@@ -498,6 +498,7 @@ export class BotGatewayHub {
     const lk = await mintBotLiveKitToken({
       botId: conn.bot.botId,
       botName: conn.bot.name,
+      avatarUrl: conn.bot.avatarUrl ?? null,
       channelId: params.channelId,
       spaceId,
       canSpeak,
