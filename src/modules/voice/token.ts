@@ -11,10 +11,15 @@ export async function mintBotLiveKitToken(params: {
   botId: string;
   botName: string;
   channelId: string;
+  spaceId?: string | null;
   canSpeak: boolean;
   canListen?: boolean;
 }): Promise<BotLiveKitTokenResult> {
-  const roomName = `space-voice-${params.channelId}`;
+  // Match voice-service's getSpaceRoomName(spaceId, channelId) so bots join the
+  // same LiveKit room as human participants in the Space voice channel.
+  const roomName = params.spaceId
+    ? `space_${params.spaceId}_channel_${params.channelId}`
+    : `space-voice-${params.channelId}`;
   const identity = `bot:${params.botId}`;
   const nowSec = Math.floor(Date.now() / 1000);
   const secretKey = new TextEncoder().encode(env.LIVEKIT_API_SECRET);
