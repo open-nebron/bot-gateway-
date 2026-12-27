@@ -823,6 +823,7 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
         const lk = await mintBotLiveKitToken({
           botId: bot.botId,
           botName: bot.name,
+          avatarUrl: bot.avatarUrl ?? null,
           channelId: id,
           spaceId: conv.spaceId ?? null,
           canSpeak,

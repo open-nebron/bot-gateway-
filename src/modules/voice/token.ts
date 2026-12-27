@@ -10,6 +10,7 @@ export interface BotLiveKitTokenResult {
 export async function mintBotLiveKitToken(params: {
   botId: string;
   botName: string;
+  avatarUrl?: string | null;
   channelId: string;
   spaceId?: string | null;
   canSpeak: boolean;
@@ -26,7 +27,11 @@ export async function mintBotLiveKitToken(params: {
 
   const token = await new SignJWT({
     name: params.botName,
-    metadata: JSON.stringify({ isBot: true, botId: params.botId }),
+    metadata: JSON.stringify({
+      isBot: true,
+      botId: params.botId,
+      avatarUrl: params.avatarUrl ?? null,
+    }),
     video: {
       roomJoin: true,
       room: roomName,
