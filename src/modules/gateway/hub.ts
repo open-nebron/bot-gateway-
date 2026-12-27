@@ -499,6 +499,7 @@ export class BotGatewayHub {
       botId: conn.bot.botId,
       botName: conn.bot.name,
       channelId: params.channelId,
+      spaceId,
       canSpeak,
       canListen: !params.selfDeaf,
     });
