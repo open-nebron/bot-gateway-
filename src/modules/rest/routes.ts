@@ -811,7 +811,7 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
           );
         }
 
-        const { install } = await assertChannelPermission({
+        const { conv, install } = await assertChannelPermission({
           db: resolveDb(),
           bridge,
           botId: bot.botId,
@@ -824,6 +824,7 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
           botId: bot.botId,
           botName: bot.name,
           channelId: id,
+          spaceId: conv.spaceId ?? null,
           canSpeak,
         });
 
