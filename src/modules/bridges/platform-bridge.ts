@@ -176,6 +176,16 @@ export interface PlatformBridge {
     threadId: string,
     payload: { senderId: string; archived?: boolean; locked?: boolean }
   ): Promise<Record<string, unknown>>;
+  listActiveVoiceUsers?(): Promise<
+    Array<{
+      userId: string;
+      spaceId: string;
+      channelId: string;
+      muted: boolean;
+      deafened: boolean;
+      joinedAt?: string;
+    }>
+  >;
 }
 
 async function parseErrorAndThrow(res: Response, fallbackMsg: string): Promise<never> {
@@ -195,6 +205,7 @@ export class HttpPlatformBridge implements PlatformBridge {
   private readonly chatUrl: string;
   private readonly spacesUrl: string;
   private readonly coreUrl: string;
+  private readonly voiceUrl: string;
   private readonly authUrl: string;
   private readonly notificationsUrl: string;
   private readonly internalToken: string;
@@ -203,6 +214,7 @@ export class HttpPlatformBridge implements PlatformBridge {
     chatUrl?: string;
     spacesUrl?: string;
     coreUrl?: string;
+    voiceUrl?: string;
     authUrl?: string;
     notificationsUrl?: string;
     internalToken?: string;
@@ -210,6 +222,7 @@ export class HttpPlatformBridge implements PlatformBridge {
     this.chatUrl = (options.chatUrl ?? env.CHAT_URL).replace(/\/+$/, '');
     this.spacesUrl = (options.spacesUrl ?? env.SPACES_URL).replace(/\/+$/, '');
     this.coreUrl = (options.coreUrl ?? env.CORE_URL).replace(/\/+$/, '');
+    this.voiceUrl = (options.voiceUrl ?? env.VOICE_URL).replace(/\/+$/, '');
     this.authUrl = (options.authUrl ?? env.AUTH_URL).replace(/\/+$/, '');
     this.notificationsUrl = (options.notificationsUrl ?? env.NOTIFICATIONS_URL).replace(/\/+$/, '');
     this.internalToken = options.internalToken ?? env.INTERNAL_TOKEN;
@@ -855,6 +868,37 @@ export class HttpPlatformBridge implements PlatformBridge {
     }
     const json = (await res.json()) as { thread?: Record<string, unknown> };
     return json.thread ?? {};
+  }
+
+  async listActiveVoiceUsers(): Promise<
+    Array<{
+      userId: string;
+      spaceId: string;
+      channelId: string;
+      muted: boolean;
+      deafened: boolean;
+      joinedAt?: string;
+    }>
+  > {
+    const res = await fetch(`${this.voiceUrl}/internal/spaces/active-voice-users`, {
+      method: 'GET',
+      headers: this.headers(),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) {
+      await parseErrorAndThrow(res, 'Failed fetching active voice users');
+    }
+    const json = (await res.json()) as {
+      participants?: Array<{
+        userId: string;
+        spaceId: string;
+        channelId: string;
+        muted: boolean;
+        deafened: boolean;
+        joinedAt?: string;
+      }>;
+    };
+    return Array.isArray(json.participants) ? json.participants : [];
   }
 }
 

@@ -791,6 +791,113 @@ export function createBotRestRoutes(deps: BotRestRouteDeps = {}): FastifyPluginA
       }
     );
 
+    app.get(
+      '/spaces/:id/voice-states',
+      {
+        schema: {
+          description: 'List active voice channel states for users currently connected in a Space',
+          tags: ['Voice'],
+          security: [{ botToken: [] }],
+        },
+      },
+      async (request) => {
+        const { id } = request.params as { id: string };
+        const bot = request.bot!;
+
+        if (
+          ((bot.flags ?? 0) &
+            (GatewayIntentBits.VOICE_CONNECT | GatewayIntentBits.GUILD_VOICE_STATES)) ===
+          0
+        ) {
+          throw new ForbiddenError(
+            'Bot lacks voice.connect or voice.states scope',
+            'missing_scope'
+          );
+        }
+
+        const install = await getBotInstallsCollection(resolveDb()).findOne({
+          botId: bot.botId,
+          targetType: 'space',
+          targetId: id,
+        });
+        if (!install) {
+          throw new ForbiddenError('Bot is not installed in this Space', 'not_installed');
+        }
+
+        if (typeof bridge.listActiveVoiceUsers !== 'function') {
+          return { spaceId: id, voiceStates: [] };
+        }
+        const active = await bridge.listActiveVoiceUsers();
+        const voiceStates = active
+          .filter((entry) => entry.spaceId === id && entry.channelId)
+          .map((entry) => ({
+            userId: entry.userId,
+            spaceId: entry.spaceId,
+            guildId: entry.spaceId,
+            channelId: entry.channelId,
+            muted: Boolean(entry.muted),
+            deafened: Boolean(entry.deafened),
+            joinedAt: entry.joinedAt,
+          }));
+        return { spaceId: id, voiceStates };
+      }
+    );
+
+    app.get(
+      '/spaces/:id/users/:userId/voice-state',
+      {
+        schema: {
+          description: 'Get the current voice channel state for a specific user in a Space',
+          tags: ['Voice'],
+          security: [{ botToken: [] }],
+        },
+      },
+      async (request) => {
+        const { id, userId } = request.params as { id: string; userId: string };
+        const bot = request.bot!;
+
+        if (
+          ((bot.flags ?? 0) &
+            (GatewayIntentBits.VOICE_CONNECT | GatewayIntentBits.GUILD_VOICE_STATES)) ===
+          0
+        ) {
+          throw new ForbiddenError(
+            'Bot lacks voice.connect or voice.states scope',
+            'missing_scope'
+          );
+        }
+
+        const install = await getBotInstallsCollection(resolveDb()).findOne({
+          botId: bot.botId,
+          targetType: 'space',
+          targetId: id,
+        });
+        if (!install) {
+          throw new ForbiddenError('Bot is not installed in this Space', 'not_installed');
+        }
+
+        if (typeof bridge.listActiveVoiceUsers !== 'function') {
+          throw new NotFoundError('User is not connected to a voice channel', 'voice_state_not_found');
+        }
+        const active = await bridge.listActiveVoiceUsers();
+        const found = active.find(
+          (entry) => entry.spaceId === id && entry.userId === userId && entry.channelId
+        );
+        if (!found) {
+          throw new NotFoundError('User is not connected to a voice channel', 'voice_state_not_found');
+        }
+        return {
+          userId: found.userId,
+          spaceId: found.spaceId,
+          guildId: found.spaceId,
+          channelId: found.channelId,
+          muted: Boolean(found.muted),
+          deafened: Boolean(found.deafened),
+          joinedAt: found.joinedAt,
+        };
+      }
+    );
+
     app.post(
       '/channels/:id/voice/join',
       {

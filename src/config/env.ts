@@ -20,6 +20,7 @@ const envSchema = z
     CHAT_URL: z.string().url().default('http://localhost:4003'),
     SPACES_URL: z.string().url().default('http://localhost:4005'),
     CORE_URL: z.string().url().default('http://localhost:4002'),
+    VOICE_URL: z.string().url().default('http://localhost:4004'),
     NOTIFICATIONS_URL: z.string().url().default('http://localhost:4008'),
     EVENTS_STREAM: z.string().min(1).default('nebron.events'),
     CONSUMER_GROUP: z.string().min(1).default('bot-gateway'),

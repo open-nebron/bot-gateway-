@@ -296,6 +296,39 @@ export class BotGatewayHub {
       spaces = [];
     }
 
+    let voiceStates: Array<{
+      userId: string;
+      spaceId: string;
+      guildId: string;
+      channelId: string;
+      muted: boolean;
+      deafened: boolean;
+      joinedAt?: string;
+    }> = [];
+    const wantsVoice =
+      ((bot.flags ?? 0) &
+        (GatewayIntentBits.VOICE_CONNECT | GatewayIntentBits.GUILD_VOICE_STATES)) !==
+      0;
+    if (wantsVoice && spaces.length > 0 && typeof this.bridge.listActiveVoiceUsers === 'function') {
+      try {
+        const spaceIdSet = new Set(spaces.map((s) => s.id));
+        const active = await this.bridge.listActiveVoiceUsers();
+        voiceStates = active
+          .filter((entry) => entry.spaceId && spaceIdSet.has(entry.spaceId) && entry.channelId)
+          .map((entry) => ({
+            userId: entry.userId,
+            spaceId: entry.spaceId,
+            guildId: entry.spaceId,
+            channelId: entry.channelId,
+            muted: Boolean(entry.muted),
+            deafened: Boolean(entry.deafened),
+            joinedAt: entry.joinedAt,
+          }));
+      } catch {
+        voiceStates = [];
+      }
+    }
+
     conn.seq += 1;
     this.sendFrame(conn.ws, {
       op: GatewayOpcode.DISPATCH,
@@ -318,6 +351,8 @@ export class BotGatewayHub {
         },
         spaces,
         guilds: spaces,
+        voiceStates,
+        voice_states: voiceStates,
       },
     });
   }
