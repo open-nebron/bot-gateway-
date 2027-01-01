@@ -15,6 +15,7 @@ import { createInteractionsRoutes } from './modules/interactions/routes.js';
 import { createUserAppRoutes } from './modules/user-app/routes.js';
 import { createAuditAndWebhookRoutes } from './modules/audit/routes.js';
 import { createDirectoryRoutes } from './modules/directory/routes.js';
+import { createActivitiesRoutes } from './modules/activities/routes.js';
 import { BotsService, defaultBotsService } from './modules/bots/service.js';
 import { defaultPlatformBridge, type PlatformBridge } from './modules/bridges/platform-bridge.js';
 import { BotGatewayHub } from './modules/gateway/hub.js';
@@ -97,6 +98,26 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   app.decorate('gatewayHub', gatewayHub);
   app.decorate('eventDispatcher', eventDispatcher);
 
+  // Strict origin isolation: activities.nebron.live may ONLY serve /sdk/* and /play/*
+  app.addHook('onRequest', async (request, reply) => {
+    const rawHost = String(request.headers.host || '').split(':')[0].toLowerCase();
+    const activitiesHost = (() => {
+      try {
+        return new URL(process.env.ACTIVITIES_PUBLIC_URL || 'https://activities.nebron.live').hostname.toLowerCase();
+      } catch {
+        return 'activities.nebron.live';
+      }
+    })();
+    if (rawHost === activitiesHost && rawHost !== 'localhost' && rawHost !== '127.0.0.1') {
+      const p = request.url.split('?')[0];
+      if (!p.startsWith('/sdk/') && !p.startsWith('/play/') && p !== '/health') {
+        return reply.status(404).send({
+          error: { code: 'not_found', message: 'Not available on sandbox host' },
+        });
+      }
+    }
+  });
+
   gatewayHub.attachToServer(app.server);
   app.addHook('onClose', async () => {
     await gatewayHub.close();
@@ -107,6 +128,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   await app.register(createOAuth2Routes({ db: options.db, bridge: options.bridge }));
   await app.register(createUserAppRoutes({ db: options.db, bridge: options.bridge }));
   await app.register(createDirectoryRoutes({ db: options.db }));
+  await app.register(
+    createActivitiesRoutes({
+      db: options.db,
+      botsService,
+      gatewayHub,
+      bridge: options.bridge,
+    })
+  );
   await app.register(
     createAuditAndWebhookRoutes({
       db: options.db,

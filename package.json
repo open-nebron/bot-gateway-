@@ -21,6 +21,7 @@
     "@nebron/permissions": "file:vendor/nebron-permissions-1.2.0.tgz",
     "dotenv": "^18.0.10",
     "fastify": "^5.12.8",
+    "fflate": "^0.8.4",
     "ioredis": "^6.0.0",
     "jose": "^6.2.17",
     "mongodb": "^7.9.0",

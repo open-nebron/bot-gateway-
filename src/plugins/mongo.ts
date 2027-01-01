@@ -139,6 +139,71 @@ export interface BotIncomingWebhookDocument {
   createdAt: Date;
 }
 
+export interface BotActivityDocument {
+  _id?: ObjectId;
+  botId: string;
+  slug: string;
+  name: string;
+  description: string;
+  iconUrl?: string | null;
+  sourceType: 'html' | 'zip' | 'external';
+  externalUrl?: string | null;
+  externalOrigin?: string | null;
+  externalDomain?: string | null;
+  mode: 'modal' | 'inline';
+  minPlayers: number;
+  maxPlayers: number;
+  enabled: boolean;
+  version: number;
+  fileCount: number;
+  totalBytes: number;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface ActivityPlayerEntry {
+  id: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string | null;
+  isVerified: boolean;
+  joinedAt: string;
+}
+
+export interface ActivityInstanceDocument {
+  _id?: ObjectId;
+  instanceId: string;
+  botId: string;
+  slug: string;
+  conversationId: string;
+  spaceId: string | null;
+  hostUserId: string;
+  players: ActivityPlayerEntry[];
+  state: unknown;
+  scores: Array<{
+    userId: string;
+    username: string;
+    displayName: string;
+    score: number;
+    meta: Record<string, unknown> | null;
+    at: string;
+  }>;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface ActivityTicketDocument {
+  _id?: ObjectId;
+  ticketHash: string;
+  instanceId: string;
+  botId: string;
+  slug: string;
+  userId: string;
+  conversationId: string;
+  spaceId: string | null;
+  expiresAt: Date;
+}
+
 let client: MongoClient | null = null;
 let db: Db | null = null;
 
@@ -203,6 +268,28 @@ export async function ensureIndexes(database: Db): Promise<void> {
     { unique: true, name: 'idx_bot_webhooks_id_unique' }
   );
   await incomingWebhooks.createIndex({ botId: 1 }, { name: 'idx_bot_webhooks_botId' });
+
+  const activities = database.collection<BotActivityDocument>('bot_activities');
+  await activities.createIndex(
+    { botId: 1, slug: 1 },
+    { unique: true, name: 'idx_bot_activities_bot_slug_unique' }
+  );
+
+  const instances = database.collection<ActivityInstanceDocument>('activity_instances');
+  await instances.createIndex(
+    { instanceId: 1 },
+    { unique: true, name: 'idx_activity_instances_id_unique' }
+  );
+
+  const tickets = database.collection<ActivityTicketDocument>('activity_tickets');
+  await tickets.createIndex(
+    { ticketHash: 1 },
+    { unique: true, name: 'idx_activity_tickets_hash_unique' }
+  );
+  await tickets.createIndex(
+    { expiresAt: 1 },
+    { expireAfterSeconds: 0, name: 'idx_activity_tickets_ttl' }
+  );
 }
 
 export function getDb(): Db {
@@ -244,6 +331,24 @@ export function getBotIncomingWebhooksCollection(
   database: Db = getDb()
 ): Collection<BotIncomingWebhookDocument> {
   return database.collection<BotIncomingWebhookDocument>('bot_incoming_webhooks');
+}
+
+export function getBotActivitiesCollection(
+  database: Db = getDb()
+): Collection<BotActivityDocument> {
+  return database.collection<BotActivityDocument>('bot_activities');
+}
+
+export function getActivityInstancesCollection(
+  database: Db = getDb()
+): Collection<ActivityInstanceDocument> {
+  return database.collection<ActivityInstanceDocument>('activity_instances');
+}
+
+export function getActivityTicketsCollection(
+  database: Db = getDb()
+): Collection<ActivityTicketDocument> {
+  return database.collection<ActivityTicketDocument>('activity_tickets');
 }
 
 export async function isMongoHealthy(): Promise<boolean> {

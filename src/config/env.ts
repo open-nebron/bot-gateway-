@@ -29,6 +29,7 @@ const envSchema = z
       .default('http://localhost:3000,http://localhost:3001,http://localhost:8081'),
     WEB_PUBLIC_URL: z.string().url().default('http://localhost:3000'),
     BOT_DASHBOARD_URL: z.string().url().default('http://localhost:3001'),
+    ACTIVITIES_PUBLIC_URL: z.string().url().default('https://activities.nebron.live'),
     BOT_REST_RATE_LIMIT: z.coerce.number().int().positive().default(50),
     BOT_WS_EVENTS_PER_MINUTE: z.coerce.number().int().positive().default(120),
     LIVEKIT_PUBLIC_URL: z.string().min(1).default('ws://localhost:7880'),

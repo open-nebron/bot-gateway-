@@ -44,7 +44,11 @@ export type GatewayEventName =
   | 'THREAD_UPDATE'
   | 'INTERACTION_CREATE'
   | 'ACTION_TRIGGERED'
-  | 'AUTOCOMPLETE_REQUEST';
+  | 'AUTOCOMPLETE_REQUEST'
+  | 'ACTIVITY_LAUNCH'
+  | 'ACTIVITY_ACTION'
+  | 'ACTIVITY_SCORE'
+  | 'ACTIVITY_LEAVE';
 
 export interface GatewayFrame<T = unknown> {
   op: number;
