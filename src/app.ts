@@ -49,6 +49,14 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
     contentSecurityPolicy: false,
   });
 
+  // Activity bundles (/play/*) rely on CSP frame-ancestors to allow embedding in app.nebron.live.
+  app.addHook('onSend', async (request, reply, payload) => {
+    if (request.url.startsWith('/play/')) {
+      reply.removeHeader('x-frame-options');
+    }
+    return payload;
+  });
+
   await app.register(cors, {
     origin: (origin, cb) => {
       if (!origin) {

@@ -287,6 +287,9 @@ export function buildActivitySdkScript(): string {
       toast: function (message, variant) {
         return callHost('ui.toast', { message: String(message || '').slice(0, 200), variant: variant || 'default' });
       },
+      copy: function (text) {
+        return callHost('ui.copy', { text: String(text || '').slice(0, 2000) });
+      },
       close: function () {
         return callHost('ui.close', {});
       },
